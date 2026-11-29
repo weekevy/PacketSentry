@@ -1,0 +1,45 @@
+[
+  {
+    "name": "port-scan-burst",
+    "detector": "port_scan",
+    "params": {
+      "port_scan_unique_ports": 20,
+      "port_scan_window_seconds": 5
+    },
+    "severity": "high",
+    "enabled": true
+  },
+  {
+    "name": "dns-tunnel-entropy",
+    "detector": "dns_tunnel",
+    "params": {
+      "dns_tunnel_entropy_threshold": 4.0,
+      "dns_tunnel_min_queries": 10,
+      "dns_tunnel_min_label_length": 20
+    },
+    "severity": "high",
+    "enabled": true
+  },
+  {
+    "name": "arp-cache-poisoning",
+    "detector": "arp_spoof",
+    "params": {
+      "arp_spoof_window_seconds": 10,
+      "arp_spoof_max_tracked_ips": 10000
+    },
+    "severity": "high",
+    "enabled": true
+  },
+  {
+    "name": "traffic-volume-spike",
+    "detector": "traffic_spike",
+    "params": {
+      "traffic_spike_bytes_per_sec": 10000000,
+      "traffic_spike_multiplier": 2.0,
+      "traffic_spike_min_bytes": 100000,
+      "traffic_spike_baseline_windows": 5
+    },
+    "severity": "medium",
+    "enabled": true
+  }
+]
