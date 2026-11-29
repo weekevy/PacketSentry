@@ -19,7 +19,11 @@ def test_wizard_writes_env_and_config(tmp_path: Path, monkeypatch: object) -> No
         "list_interfaces",
         lambda: [InterfaceInfo("eth0", ("192.0.2.10/24",), True)],
     )
-    monkeypatch.setattr(setup_wizard, "_check_ollama", lambda base_url, model: True)
+    monkeypatch.setattr(
+        setup_wizard,
+        "_check_provider",
+        lambda provider, *, api_key, base_url, model: True,
+    )
 
     def fake_select(prompt: str, **kwargs: object) -> object:
         class Answer:
@@ -28,6 +32,8 @@ def test_wizard_writes_env_and_config(tmp_path: Path, monkeypatch: object) -> No
                     return "eth0  (192.0.2.10/24)"
                 if "provider" in prompt:
                     return "ollama"
+                if "theme" in prompt:
+                    return "cyber"
                 return "medium"
 
         return Answer()
@@ -76,6 +82,7 @@ def test_wizard_writes_env_and_config(tmp_path: Path, monkeypatch: object) -> No
     assert config.capture.interface == "eth0"
     assert config.alerts.enabled == ["desktop"]
     assert config.alerts.min_severity.value == "medium"
+    assert config.ui.theme.value == "cyber"
     assert config.secrets.llm_provider.value == "ollama"
 
     reloaded = load_config(config_path, env_path)

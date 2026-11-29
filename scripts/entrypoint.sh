@@ -54,7 +54,7 @@ fi
 # Allow `docker compose run --rm netsentinel setup` (and friends).
 if [[ "$#" -gt 0 ]]; then
   case "$1" in
-    setup|run|validate|test-alert|replay|dashboard|version)
+    setup|config|tui|run|validate|test-alert|replay|dashboard|version)
       exec netsentinel "$@"
       ;;
   esac

@@ -56,6 +56,19 @@ def max_severity(*values: Severity | str) -> Severity:
 class LLMProvider(StrEnum):
     OLLAMA = "ollama"
     OPENAI = "openai"
+    DEEPSEEK = "deepseek"
+    ANTHROPIC = "anthropic"
+    CUSTOM = "custom"
+
+
+class UITheme(StrEnum):
+    """Built-in terminal color themes."""
+
+    DEFAULT = "default"
+    DARK = "dark"
+    LIGHT = "light"
+    MONO = "mono"
+    CYBER = "cyber"
 
 
 class CaptureConfig(BaseModel):
@@ -142,6 +155,12 @@ class StorageConfig(BaseModel):
     jsonl_path: str = "data/events.jsonl"
 
 
+class UIConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    theme: UITheme = UITheme.DEFAULT
+
+
 class Secrets(BaseModel):
     """Values sourced exclusively from environment variables / .env."""
 
@@ -153,27 +172,96 @@ class Secrets(BaseModel):
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-4o-mini"
+    deepseek_api_key: str = ""
+    deepseek_base_url: str = "https://api.deepseek.com/v1"
+    deepseek_model: str = "deepseek-chat"
+    anthropic_api_key: str = ""
+    anthropic_base_url: str = "https://api.anthropic.com/v1"
+    anthropic_model: str = "claude-3-5-sonnet-latest"
+    custom_api_key: str = ""
+    custom_base_url: str = "http://localhost:8000/v1"
+    custom_model: str = "local-model"
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     discord_webhook_url: str = ""
+
+    def provider_settings(self) -> tuple[str, str, str]:
+        """Return ``(api_key, base_url, model)`` for the selected provider."""
+
+        if self.llm_provider is LLMProvider.OLLAMA:
+            return "", self.ollama_base_url, self.ollama_model
+        if self.llm_provider is LLMProvider.OPENAI:
+            return self.openai_api_key, self.openai_base_url, self.openai_model
+        if self.llm_provider is LLMProvider.DEEPSEEK:
+            return self.deepseek_api_key, self.deepseek_base_url, self.deepseek_model
+        if self.llm_provider is LLMProvider.ANTHROPIC:
+            return self.anthropic_api_key, self.anthropic_base_url, self.anthropic_model
+        return self.custom_api_key, self.custom_base_url, self.custom_model
+
+    def with_provider_settings(
+        self,
+        provider: LLMProvider,
+        *,
+        api_key: str,
+        base_url: str,
+        model: str,
+    ) -> Secrets:
+        """Return a copy with the selected provider's connection updated."""
+
+        fields: dict[str, str] = {}
+        if provider is LLMProvider.OLLAMA:
+            fields = {"ollama_base_url": base_url, "ollama_model": model}
+        elif provider is LLMProvider.OPENAI:
+            fields = {
+                "openai_api_key": api_key,
+                "openai_base_url": base_url,
+                "openai_model": model,
+            }
+        elif provider is LLMProvider.DEEPSEEK:
+            fields = {
+                "deepseek_api_key": api_key,
+                "deepseek_base_url": base_url,
+                "deepseek_model": model,
+            }
+        elif provider is LLMProvider.ANTHROPIC:
+            fields = {
+                "anthropic_api_key": api_key,
+                "anthropic_base_url": base_url,
+                "anthropic_model": model,
+            }
+        else:
+            fields = {
+                "custom_api_key": api_key,
+                "custom_base_url": base_url,
+                "custom_model": model,
+            }
+        return Secrets.model_validate(
+            {**self.model_dump(mode="json"), "llm_provider": provider.value, **fields}
+        )
 
     def missing_for_run(self, *, llm_enabled: bool, alert_channels: list[str] | tuple[str, ...]) -> list[str]:
         """Return the names of required but empty settings."""
 
         missing: list[str] = []
         if llm_enabled:
-            if self.llm_provider is LLMProvider.OPENAI:
-                if not self.openai_api_key.strip():
-                    missing.append("OPENAI_API_KEY")
-                if not self.openai_base_url.strip():
-                    missing.append("OPENAI_BASE_URL")
-                if not self.openai_model.strip():
-                    missing.append("OPENAI_MODEL")
-            else:
-                if not self.ollama_base_url.strip():
-                    missing.append("OLLAMA_BASE_URL")
-                if not self.ollama_model.strip():
-                    missing.append("OLLAMA_MODEL")
+            key, base_url, model = self.provider_settings()
+            prefix = {
+                LLMProvider.OLLAMA: "OLLAMA",
+                LLMProvider.OPENAI: "OPENAI",
+                LLMProvider.DEEPSEEK: "DEEPSEEK",
+                LLMProvider.ANTHROPIC: "ANTHROPIC",
+                LLMProvider.CUSTOM: "CUSTOM",
+            }[self.llm_provider]
+            if (
+                self.llm_provider
+                in {LLMProvider.OPENAI, LLMProvider.DEEPSEEK, LLMProvider.ANTHROPIC}
+                and not key.strip()
+            ):
+                missing.append(f"{prefix}_API_KEY")
+            if not base_url.strip():
+                missing.append(f"{prefix}_BASE_URL")
+            if not model.strip():
+                missing.append(f"{prefix}_MODEL")
 
         channels = set(alert_channels)
         if "telegram" in channels:
@@ -217,6 +305,7 @@ class AppConfig(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     alerts: AlertsConfig = Field(default_factory=AlertsConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
+    ui: UIConfig = Field(default_factory=UIConfig)
     secrets: Secrets = Field(default_factory=Secrets, exclude=True)
 
     def missing_required_settings(self) -> list[str]:

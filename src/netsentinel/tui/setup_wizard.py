@@ -23,12 +23,16 @@ from ..config.loader import (
     write_config,
     write_env,
 )
-from ..config.models import AppConfig, LLMProvider, Secrets, Severity
+from ..config.models import AppConfig, LLMProvider, Secrets, Severity, UITheme
 from ..errors import ConfigError, WizardError
+from ..llm.anthropic_client import AnthropicClient
+from ..llm.base import LLMClient
 from ..llm.ollama_client import OllamaClient
 from ..llm.openai_client import OpenAIClient
+from ..llm.providers import PROVIDERS, provider_info
+from .theme import apply_theme, resolve_theme, theme_specs
 
-console = Console()
+console = Console(theme=resolve_theme(UITheme.DEFAULT))
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,18 +126,29 @@ def _confirm(prompt: str, *, default: bool) -> bool:
     return bool(answer)
 
 
-def _check_ollama(base_url: str, model: str) -> bool:
-    client = OllamaClient(base_url=base_url, model=model, timeout=5)
+def _check_provider(
+    provider: LLMProvider,
+    *,
+    api_key: str,
+    base_url: str,
+    model: str,
+) -> bool:
     try:
-        return client.health_check()
-    finally:
-        client.close()
-
-
-def _check_openai(api_key: str, base_url: str, model: str) -> bool:
-    if not api_key:
+        if provider is LLMProvider.OLLAMA:
+            client: LLMClient = OllamaClient(base_url=base_url, model=model, timeout=5)
+        elif provider is LLMProvider.ANTHROPIC:
+            client = AnthropicClient(
+                api_key=api_key, base_url=base_url, model=model, timeout=8
+            )
+        else:
+            client = OpenAIClient(
+                api_key=api_key or "not-needed",
+                base_url=base_url,
+                model=model,
+                timeout=8,
+            )
+    except Exception:
         return False
-    client = OpenAIClient(api_key=api_key, base_url=base_url, model=model, timeout=8)
     try:
         return client.health_check()
     finally:
@@ -162,57 +177,49 @@ def _select_interface(existing: AppConfig | None) -> str:
     return str(selected).split()[0]
 
 
-def _configure_ollama(existing: AppConfig | None) -> tuple[str, str]:
+def _configure_provider(existing: AppConfig | None, provider: LLMProvider) -> Secrets:
+    info = provider_info(provider)
+    base_secrets = existing.secrets if existing else Secrets()
+    if existing is not None:
+        probe = base_secrets.model_copy(update={"llm_provider": provider})
+        current_key, current_base, current_model = probe.provider_settings()
+    else:
+        current_key, current_base, current_model = "", "", ""
+
     base_url = _ask_text(
-        "Ollama base URL",
-        existing.secrets.ollama_base_url if existing else "http://localhost:11434",
+        f"{info.label} base URL",
+        current_base or info.base_url,
     )
     model = _ask_text(
-        "Ollama model",
-        existing.secrets.ollama_model if existing else "mistral",
+        f"{info.label} model",
+        current_model or info.model,
     )
-    if not _check_ollama(base_url, model):
+
+    api_key = current_key
+    if info.requires_key or provider is LLMProvider.CUSTOM:
+        entered = _ask_secret(f"{info.label} API key (blank keeps the current value)")
+        api_key = entered or current_key
+    if info.requires_key and not api_key:
+        raise WizardError(f"{info.label} requires a non-empty API key")
+
+    if not _check_provider(provider, api_key=api_key, base_url=base_url, model=model):
         console.print(
             Panel(
-                f"Could not reach Ollama at [bold]{base_url}[/bold].\n"
-                "Start it with `ollama serve` and pull the model, or continue and fix it later.",
+                f"Could not verify [bold]{info.label}[/bold] at {base_url}.\n"
+                "Check the key, base URL, and model; you can continue and fix it later.",
                 title="Connection check failed",
-                border_style="yellow",
+                border_style="warning",
             )
         )
-        if not _confirm("Continue with this Ollama configuration?", default=True):
+        if not _confirm(f"Continue with this {info.label} configuration?", default=True):
             raise WizardError("setup cancelled")
-    return base_url, model
 
-
-def _configure_openai(existing: AppConfig | None) -> tuple[str, str, str]:
-    current_key = existing.secrets.openai_api_key if existing else ""
-    entered_key = _ask_secret("OpenAI API key (blank keeps the current value)")
-    api_key = entered_key or current_key
-    if not api_key:
-        raise WizardError(
-            "OpenAI requires a non-empty API key; re-run setup with a key or choose Ollama"
-        )
-    base_url = _ask_text(
-        "OpenAI-compatible base URL",
-        existing.secrets.openai_base_url if existing else "https://api.openai.com/v1",
+    return base_secrets.with_provider_settings(
+        provider,
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
     )
-    model = _ask_text(
-        "OpenAI model",
-        existing.secrets.openai_model if existing else "gpt-4o-mini",
-    )
-    if not _check_openai(api_key, base_url, model):
-        console.print(
-            Panel(
-                "The provider health check failed. Check the key, base URL, and model.\n"
-                "You can continue and fix the values in .env later.",
-                title="Connection check failed",
-                border_style="yellow",
-            )
-        )
-        if not _confirm("Continue with this OpenAI configuration?", default=True):
-            raise WizardError("setup cancelled")
-    return api_key, base_url, model
 
 
 def _configure_alerts(existing: AppConfig | None) -> tuple[list[str], str, str, str, Severity]:
@@ -251,6 +258,21 @@ def _configure_alerts(existing: AppConfig | None) -> tuple[list[str], str, str, 
     return channels, telegram_token, telegram_chat, discord_url, Severity(str(severity_choice))
 
 
+def _configure_theme(existing: AppConfig | None) -> UITheme:
+    choices = [
+        questionary.Choice(
+            title=f"{spec.name:<8} {spec.description}",
+            value=spec.name,
+        )
+        for spec in theme_specs()
+    ]
+    current = existing.ui.theme.value if existing else UITheme.DEFAULT.value
+    selected = questionary.select("Terminal theme", choices=choices, default=current).ask()
+    if selected is None:
+        raise WizardError("setup cancelled")
+    return UITheme(str(selected))
+
+
 def run_setup_wizard(
     *,
     config_path: str | Path | None = None,
@@ -269,6 +291,8 @@ def run_setup_wizard(
             existing = load_config(cfg_path, env_file)
         except ConfigError:
             existing = None
+    if existing is not None:
+        apply_theme(console, existing.ui.theme.value)
 
     if (
         (cfg_path.exists() or env_file.exists())
@@ -290,35 +314,18 @@ def run_setup_wizard(
 
     interface = _select_interface(existing)
 
-    provider = questionary.select(
+    provider_choice = questionary.select(
         "Which LLM provider should be used?",
-        choices=["ollama", "openai"],
+        choices=[
+            questionary.Choice(title=info.label, value=info.provider.value)
+            for info in PROVIDERS
+        ],
         default=existing.secrets.llm_provider.value if existing else "ollama",
     ).ask()
-    if provider is None:
+    if provider_choice is None:
         raise WizardError("setup cancelled")
-
-    secrets = Secrets()
-    if provider == "ollama":
-        base_url, model = _configure_ollama(existing)
-        secrets = Secrets(
-            llm_provider=LLMProvider.OLLAMA,
-            ollama_base_url=base_url,
-            ollama_model=model,
-            openai_api_key=existing.secrets.openai_api_key if existing else "",
-            openai_base_url=existing.secrets.openai_base_url if existing else "https://api.openai.com/v1",
-            openai_model=existing.secrets.openai_model if existing else "gpt-4o-mini",
-        )
-    else:
-        api_key, base_url, model = _configure_openai(existing)
-        secrets = Secrets(
-            llm_provider=LLMProvider.OPENAI,
-            openai_api_key=api_key,
-            openai_base_url=base_url,
-            openai_model=model,
-            ollama_base_url=existing.secrets.ollama_base_url if existing else "http://localhost:11434",
-            ollama_model=existing.secrets.ollama_model if existing else "mistral",
-        )
+    provider = LLMProvider(str(provider_choice))
+    secrets = _configure_provider(existing, provider)
 
     channels, telegram_token, telegram_chat, discord_url, min_severity = _configure_alerts(existing)
     if "telegram" in channels and not (telegram_token and telegram_chat):
@@ -342,6 +349,9 @@ def run_setup_wizard(
         }
     )
 
+    theme = _configure_theme(existing)
+    apply_theme(console, theme.value)
+
     base: dict[str, Any] = (
         existing.model_dump(mode="json", exclude={"secrets"}) if existing else AppConfig().model_dump(mode="json", exclude={"secrets"})
     )
@@ -349,6 +359,7 @@ def run_setup_wizard(
     base["llm"]["enabled"] = True
     base["alerts"]["enabled"] = channels
     base["alerts"]["min_severity"] = min_severity.value
+    base["ui"]["theme"] = theme.value
     base["secrets"] = secrets.model_dump(mode="json")
     config = AppConfig.model_validate(base)
 
@@ -362,10 +373,11 @@ def run_setup_wizard(
     summary.add_row("LLM provider", secrets.llm_provider.value)
     summary.add_row(
         "Model",
-        secrets.ollama_model if secrets.llm_provider is LLMProvider.OLLAMA else secrets.openai_model,
+        secrets.provider_settings()[2],
     )
     summary.add_row("Alert channels", ", ".join(channels) or "none")
     summary.add_row("Minimum alert severity", min_severity.value)
+    summary.add_row("Theme", theme.value)
     console.print(summary)
     console.print("Next: [bold]netsentinel validate[/bold] then [bold]netsentinel run[/bold]")
 

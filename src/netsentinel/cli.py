@@ -1,4 +1,4 @@
-"""Typer CLI: setup, run, validate, test-alert, replay, dashboard."""
+"""Typer CLI: setup, config, run, validate, test-alert, replay, dashboard."""
 
 from __future__ import annotations
 
@@ -18,30 +18,44 @@ from .alerts import build_channels, build_test_alert
 from .alerts.desktop import DesktopChannel
 from .capture.tshark_runner import tshark_available
 from .config.loader import (
+    default_config_path,
     load_all,
     load_config,
     resolve_storage_path,
+    write_config,
 )
-from .config.models import AppConfig, Severity, severity_rank
+from .config.models import AppConfig, Severity, UITheme, severity_rank
 from .detectors.registry import DetectorRegistry
-from .errors import NetSentinelError
+from .errors import ConfigError, NetSentinelError
 from .llm import build_llm_client
 from .main import run_monitor
 from .replay import replay_file
+from .tui.config_menu import run_config_menu, set_theme, show_configuration
 from .tui.dashboard import run_dashboard
 from .tui.setup_wizard import run_setup_wizard
+from .tui.theme import apply_theme, resolve_theme, theme_names
 
 app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
     help="NetSentinel-AI — LLM-assisted network security monitoring.",
 )
-console = Console()
+console = Console(theme=resolve_theme(UITheme.DEFAULT))
 
 
 def _fail(exc: Exception) -> NoReturn:
-    console.print(f"[bold red]Error:[/bold red] {exc}")
+    console.print(f"[error]Error:[/error] {exc}")
     raise typer.Exit(1)
+
+
+def _apply_configured_theme(config: Path | None, env_file: Path | None) -> None:
+    """Apply the saved theme when the configuration can be loaded."""
+
+    try:
+        cfg = load_config(config, env_file)
+    except NetSentinelError:
+        return
+    apply_theme(console, cfg.ui.theme.value)
 
 
 @app.command("setup")
@@ -76,6 +90,7 @@ def run(
 ) -> None:
     """Start capturing traffic and monitoring for suspicious behavior."""
 
+    _apply_configured_theme(config, env_file)
     try:
         run_monitor(
             config_path=str(config) if config else None,
@@ -108,6 +123,7 @@ def validate(
     cfg: AppConfig | None = None
     try:
         cfg, rules = load_all(config, env_file)
+        apply_theme(console, cfg.ui.theme.value)
         add("config", True, "configuration and rules parsed")
         try:
             detectors = DetectorRegistry.build(cfg, rules)
@@ -181,7 +197,7 @@ def validate(
             ok = bool(check["ok"])
             table.add_row(
                 str(check["check"]),
-                "[green]PASS[/green]" if ok else "[red]FAIL[/red]",
+                "[success]PASS[/success]" if ok else "[error]FAIL[/error]",
                 str(check["detail"]),
             )
         console.print(table)
@@ -200,9 +216,10 @@ def test_alert(
 
     try:
         cfg = load_config(config, env_file)
+        apply_theme(console, cfg.ui.theme.value)
         channels = build_channels(cfg)
         if not channels:
-            console.print("[red]No deliverable alert channels are configured.[/red]")
+            console.print("[error]No deliverable alert channels are configured.[/error]")
             raise typer.Exit(1)
 
         alert = build_test_alert(severity)
@@ -213,7 +230,10 @@ def test_alert(
         for channel in channels:
             ok = channel.send(alert)
             successes += int(ok)
-            table.add_row(channel.name, "[green]sent[/green]" if ok else "[red]failed[/red]")
+            table.add_row(
+                channel.name,
+                "[success]sent[/success]" if ok else "[error]failed[/error]",
+            )
             channel.close()
         console.print(table)
         if successes == 0:
@@ -233,6 +253,7 @@ def replay(
 ) -> None:
     """Run detectors against a capture file without touching live storage."""
 
+    _apply_configured_theme(config, env_file)
     try:
         result = replay_file(
             path,
@@ -268,7 +289,7 @@ def replay(
         f"[bold]{result.window_count}[/bold] window(s); analysis mode: [bold]{result.mode}[/bold]"
     )
     if not result.items:
-        console.print("[yellow]No detector fired. Try a fixture with known-bad traffic.[/yellow]")
+        console.print("[warning]No detector fired. Try a fixture with known-bad traffic.[/warning]")
         return
 
     table = Table(title=f"Detected events ({len(result.items)})")
@@ -292,15 +313,89 @@ def replay(
 def dashboard(
     db: Path | None = typer.Option(None, "--db", help="Path to netsentinel.db."),
     refresh: float = typer.Option(2.0, "--refresh", min=0.1, help="Refresh interval in seconds."),
+    config: Path | None = typer.Option(None, "--config", "-c", help="Path to config.yaml."),
+    env_file: Path | None = typer.Option(None, "--env-file", help="Path to .env."),
 ) -> None:
     """Show a live view of recent alerts from SQLite."""
 
-    db_path = db or Path("data/netsentinel.db")
+    cfg: AppConfig | None = None
     try:
-        run_dashboard(db_path, refresh=refresh)
+        cfg = load_config(config, env_file)
+        apply_theme(console, cfg.ui.theme.value)
+    except NetSentinelError:
+        pass
+
+    db_path = db or (Path(cfg.storage.db_path) if cfg else Path("data/netsentinel.db"))
+    theme = cfg.ui.theme if cfg else UITheme.DEFAULT
+    try:
+        run_dashboard(db_path, refresh=refresh, theme=theme)
     except KeyboardInterrupt:
         raise typer.Exit(130) from None
     except OSError as exc:
+        _fail(exc)
+
+
+@app.command("tui")
+def tui(
+    config: Path | None = typer.Option(None, "--config", "-c", help="Path to config.yaml."),
+    env_file: Path | None = typer.Option(None, "--env-file", help="Path to .env."),
+) -> None:
+    """Open the full-screen control center (configuration, run, restart, logs)."""
+
+    try:
+        from .tui.app import NetSentinelApp
+
+        NetSentinelApp(
+            config_path=config,
+            env_path=env_file,
+        ).run()
+    except KeyboardInterrupt:
+        raise typer.Exit(130) from None
+    except NetSentinelError as exc:
+        _fail(exc)
+
+
+@app.command("config")
+def config_command(
+    show: bool = typer.Option(False, "--show", help="Print the effective configuration and exit."),
+    as_json: bool = typer.Option(False, "--json", help="With --show, emit JSON."),
+    theme: str | None = typer.Option(
+        None,
+        "--theme",
+        help=f"Set and save the UI theme ({', '.join(theme_names())}).",
+    ),
+    config: Path | None = typer.Option(None, "--config", "-c", help="Path to config.yaml."),
+    env_file: Path | None = typer.Option(None, "--env-file", help="Path to .env."),
+) -> None:
+    """Open the interactive settings menu, or inspect the configuration."""
+
+    try:
+        cfg = load_config(config, env_file)
+        apply_theme(console, cfg.ui.theme.value)
+
+        if theme is not None:
+            requested = theme.strip().lower()
+            if requested not in theme_names():
+                raise ConfigError(
+                    f"unknown theme {theme!r}; choose from: {', '.join(theme_names())}"
+                )
+            cfg = set_theme(cfg, requested)
+            cfg_path = Path(config).expanduser() if config else default_config_path()
+            write_config(cfg_path, cfg)
+            apply_theme(console, requested)
+            console.print(f"[success]Theme set to {requested} in {cfg_path}[/success]")
+
+        if show or as_json:
+            show_configuration(cfg, as_json=as_json)
+            return
+        if theme is not None:
+            return
+
+        run_config_menu(config_path=config, env_path=env_file)
+    except KeyboardInterrupt:
+        console.print("\n[muted]Configuration cancelled.[/muted]")
+        raise typer.Exit(130) from None
+    except NetSentinelError as exc:
         _fail(exc)
 
 

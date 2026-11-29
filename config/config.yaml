@@ -1,45 +1,37 @@
 # NetSentinel-AI runtime configuration.
-# Secrets live in .env; this file is safe to commit.
-
 capture:
-  # Interface to sniff. Run `netsentinel setup` to pick one interactively.
-  interface: eth0
-  # BPF filter passed to tshark/scapy. Empty string disables the filter.
-  bpf_filter: "ip or arp"
-  # Length of each analysis window, in seconds.
-  window_seconds: 10
-  # Hard cap on packets buffered for one window. Prevents unbounded memory use
-  # on very busy links; the window is processed early when the cap is reached.
+  interface: wlp4s0
+  bpf_filter: ip or arp
+  window_seconds: 10.0
   buffer_size: 5000
-
 detection:
-  enabled: [port_scan, dns_tunnel, arp_spoof, traffic_spike]
-  # Suppress repeat alerts for the same detector/source/destination pair.
-  cooldown_seconds: 60
+  enabled:
+  - port_scan
+  - dns_tunnel
+  - arp_spoof
+  - traffic_spike
+  cooldown_seconds: 60.0
   thresholds:
     port_scan_unique_ports: 20
-    port_scan_window_seconds: 5
+    port_scan_window_seconds: 5.0
     dns_tunnel_entropy_threshold: 4.0
     dns_tunnel_min_queries: 10
     dns_tunnel_min_label_length: 20
-    arp_spoof_window_seconds: 10
+    arp_spoof_window_seconds: 10.0
     arp_spoof_max_tracked_ips: 10000
-    traffic_spike_bytes_per_sec: 10000000
+    traffic_spike_bytes_per_sec: 10000000.0
     traffic_spike_multiplier: 2.0
     traffic_spike_min_bytes: 100000
     traffic_spike_baseline_windows: 5
-
 llm:
   enabled: true
-  # Events below this severity skip the LLM and use the deterministic fallback.
   min_severity_to_analyze: low
-  timeout_seconds: 30
-
+  timeout_seconds: 30.0
 alerts:
-  # Available: telegram, discord, desktop
-  enabled: [telegram, discord]
+  enabled: []
   min_severity: medium
-
 storage:
   db_path: data/netsentinel.db
   jsonl_path: data/events.jsonl
+ui:
+  theme: cyber

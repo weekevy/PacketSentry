@@ -1,19 +1,23 @@
 PYTHON ?= python3
 VENV ?= .venv
 BIN := $(VENV)/bin
+VENV_STAMP := $(VENV)/.installed
 
 .DEFAULT_GOAL := help
-.PHONY: help venv install dev test cov lint format typecheck setup run replay validate \
-        docker-build docker-up docker-setup clean
+.PHONY: help venv install dev test cov lint format typecheck setup config run run-headless replay validate \
+        docker-build docker-up docker-setup docker-config docker-tui clean
 
 help: ## Show this help.
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
 
-venv: ## Create the virtualenv and install the project with dev dependencies.
+venv: $(VENV_STAMP) ## Create the virtualenv and install the project with dev dependencies.
+
+$(VENV_STAMP): pyproject.toml requirements.txt
 	test -d $(VENV) || $(PYTHON) -m venv $(VENV)
 	$(BIN)/python -m pip install --upgrade pip
 	$(BIN)/python -m pip install -e ".[dev]"
+	touch $(VENV_STAMP)
 
 install: venv ## Alias for venv.
 
@@ -37,7 +41,13 @@ typecheck: venv ## Run mypy.
 setup: venv ## Run the interactive setup wizard.
 	$(BIN)/netsentinel setup
 
-run: venv ## Start monitoring.
+config: venv ## Open the interactive settings menu (LLM, alerts, theme, ...).
+	$(BIN)/netsentinel config
+
+run: venv ## Open the full-screen control center (config, run, restart, logs).
+	$(BIN)/netsentinel tui
+
+run-headless: venv ## Start the monitor without the TUI.
 	$(BIN)/netsentinel run
 
 replay: venv ## Replay the bundled fixture with the mock LLM.
@@ -54,6 +64,12 @@ docker-up: ## Build and start the container (first run shows the wizard).
 
 docker-setup: ## Run the setup wizard in a one-off container.
 	docker compose run --rm netsentinel setup
+
+docker-config: ## Open the settings menu in a one-off container.
+	docker compose run --rm netsentinel config
+
+docker-tui: ## Open the full-screen control center in a one-off container.
+	docker compose run --rm netsentinel tui
 
 clean: ## Remove caches and generated runtime data.
 	rm -rf .pytest_cache .ruff_cache .mypy_cache build dist *.egg-info

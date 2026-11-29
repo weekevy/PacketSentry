@@ -32,6 +32,15 @@ ENV_KEYS: tuple[str, ...] = (
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
     "OPENAI_MODEL",
+    "DEEPSEEK_API_KEY",
+    "DEEPSEEK_BASE_URL",
+    "DEEPSEEK_MODEL",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_MODEL",
+    "CUSTOM_API_KEY",
+    "CUSTOM_BASE_URL",
+    "CUSTOM_MODEL",
     "TELEGRAM_BOT_TOKEN",
     "TELEGRAM_CHAT_ID",
     "DISCORD_WEBHOOK_URL",
@@ -118,6 +127,15 @@ def _build_secrets() -> Secrets:
         openai_api_key=os.getenv("OPENAI_API_KEY", "").strip(),
         openai_base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").strip(),
         openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip(),
+        deepseek_api_key=os.getenv("DEEPSEEK_API_KEY", "").strip(),
+        deepseek_base_url=os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1").strip(),
+        deepseek_model=os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip(),
+        anthropic_api_key=os.getenv("ANTHROPIC_API_KEY", "").strip(),
+        anthropic_base_url=os.getenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1").strip(),
+        anthropic_model=os.getenv("ANTHROPIC_MODEL", "claude-3-5-sonnet-latest").strip(),
+        custom_api_key=os.getenv("CUSTOM_API_KEY", "").strip(),
+        custom_base_url=os.getenv("CUSTOM_BASE_URL", "http://localhost:8000/v1").strip(),
+        custom_model=os.getenv("CUSTOM_MODEL", "local-model").strip(),
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_chat_id=os.getenv("TELEGRAM_CHAT_ID", "").strip(),
         discord_webhook_url=os.getenv("DISCORD_WEBHOOK_URL", "").strip(),
@@ -218,29 +236,74 @@ def is_first_run(env_path: str | Path | None = None) -> bool:
     The ``.env`` file is consulted for values that are not already set.
     """
 
-    provider = os.getenv("LLM_PROVIDER", "").strip().lower()
-    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
-
     path = Path(env_path).expanduser() if env_path else default_env_path()
+    values: dict[str, str | None] = {}
     if path.exists():
         try:
-            values = dotenv_values(path)
+            values = dict(dotenv_values(path))
         except (OSError, ValueError):
             values = {}
-        if not provider:
-            provider = (values.get("LLM_PROVIDER") or "").strip().lower()
-        if not openai_key:
-            openai_key = (values.get("OPENAI_API_KEY") or "").strip()
 
+    def value(name: str, default: str = "") -> str:
+        return os.getenv(name, "").strip() or (values.get(name) or "").strip() or default
+
+    provider = value("LLM_PROVIDER").lower()
     if not provider:
         return True
-    return bool(provider == LLMProvider.OPENAI.value and not openai_key)
+
+    if provider == LLMProvider.OLLAMA.value:
+        return False
+    if provider == LLMProvider.OPENAI.value:
+        return not value("OPENAI_API_KEY")
+    if provider == LLMProvider.DEEPSEEK.value:
+        return not value("DEEPSEEK_API_KEY")
+    if provider == LLMProvider.ANTHROPIC.value:
+        return not value("ANTHROPIC_API_KEY")
+    if provider == LLMProvider.CUSTOM.value:
+        return not value("CUSTOM_BASE_URL") or not value("CUSTOM_MODEL")
+    return True
 
 
 def config_to_dict(config: AppConfig) -> dict[str, Any]:
     """Serialize runtime config for YAML, excluding secrets."""
 
     return config.model_dump(mode="json", exclude={"secrets"})
+
+
+def _secret_status(value: str) -> str:
+    return "set" if value.strip() else "missing"
+
+
+def redacted_config_dict(config: AppConfig) -> dict[str, Any]:
+    """Serialize the effective configuration for display.
+
+    Non-secret values are shown as-is. Secret values are replaced with
+    ``set``/``missing`` so the output is safe to paste into a bug report.
+    """
+
+    data = config_to_dict(config)
+    secrets = config.secrets
+    data["secrets"] = {
+        "llm_provider": secrets.llm_provider.value,
+        "ollama_base_url": secrets.ollama_base_url,
+        "ollama_model": secrets.ollama_model,
+        "openai_base_url": secrets.openai_base_url,
+        "openai_model": secrets.openai_model,
+        "openai_api_key": _secret_status(secrets.openai_api_key),
+        "deepseek_base_url": secrets.deepseek_base_url,
+        "deepseek_model": secrets.deepseek_model,
+        "deepseek_api_key": _secret_status(secrets.deepseek_api_key),
+        "anthropic_base_url": secrets.anthropic_base_url,
+        "anthropic_model": secrets.anthropic_model,
+        "anthropic_api_key": _secret_status(secrets.anthropic_api_key),
+        "custom_base_url": secrets.custom_base_url,
+        "custom_model": secrets.custom_model,
+        "custom_api_key": _secret_status(secrets.custom_api_key),
+        "telegram_bot_token": _secret_status(secrets.telegram_bot_token),
+        "telegram_chat_id": _secret_status(secrets.telegram_chat_id),
+        "discord_webhook_url": _secret_status(secrets.discord_webhook_url),
+    }
+    return data
 
 
 def _env_value(value: str) -> str:
@@ -271,13 +334,22 @@ def write_env(path: str | Path, secrets: Secrets) -> Path:
         "OPENAI_API_KEY": secrets.openai_api_key,
         "OPENAI_BASE_URL": secrets.openai_base_url,
         "OPENAI_MODEL": secrets.openai_model,
+        "DEEPSEEK_API_KEY": secrets.deepseek_api_key,
+        "DEEPSEEK_BASE_URL": secrets.deepseek_base_url,
+        "DEEPSEEK_MODEL": secrets.deepseek_model,
+        "ANTHROPIC_API_KEY": secrets.anthropic_api_key,
+        "ANTHROPIC_BASE_URL": secrets.anthropic_base_url,
+        "ANTHROPIC_MODEL": secrets.anthropic_model,
+        "CUSTOM_API_KEY": secrets.custom_api_key,
+        "CUSTOM_BASE_URL": secrets.custom_base_url,
+        "CUSTOM_MODEL": secrets.custom_model,
         "TELEGRAM_BOT_TOKEN": secrets.telegram_bot_token,
         "TELEGRAM_CHAT_ID": secrets.telegram_chat_id,
         "DISCORD_WEBHOOK_URL": secrets.discord_webhook_url,
     }
     lines = [
         "# NetSentinel-AI secrets - do not commit this file.",
-        "# Generated by `netsentinel setup`; edit with care.",
+        "# Generated by `netsentinel setup` / `netsentinel config`; edit with care.",
     ]
     for key in ENV_KEYS:
         lines.append(f"{key}={_env_value(mapping[key])}")

@@ -8,9 +8,10 @@ from typing import Any
 import httpx
 import pytest
 
-from netsentinel.config.models import Severity
+from netsentinel.config.models import AppConfig, LLMProvider, Secrets, Severity
 from netsentinel.detectors.base import Event
 from netsentinel.errors import LLMError
+from netsentinel.llm import AnthropicClient, build_llm_client, provider_info
 from netsentinel.llm.base import (
     LLMAnalysis,
     MockLLMClient,
@@ -232,3 +233,95 @@ def test_mock_client_returns_valid_analysis() -> None:
     assert analysis.severity is Severity.HIGH
     assert analysis.summary.startswith("[mock]")
     assert analysis.confidence == pytest.approx(0.55)
+
+
+def test_anthropic_client_parses_structured_response() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/messages"
+        assert request.headers["x-api-key"] == "sk-ant-test"
+        assert request.headers["anthropic-version"] == "2023-06-01"
+        body = json.loads(request.content)
+        assert body["system"] == SYSTEM_PROMPT
+        assert body["messages"][0]["role"] == "user"
+        return httpx.Response(
+            200,
+            json={"content": [{"type": "text", "text": json.dumps(VALID)}]},
+        )
+
+    client = AnthropicClient(
+        api_key="sk-ant-test",
+        base_url="http://anthropic.test/v1",
+        model="claude-test",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    try:
+        analysis = client.analyze(make_event())
+    finally:
+        client.close()
+
+    assert analysis.severity is Severity.HIGH
+    assert analysis.category == "port_scan"
+
+
+def test_anthropic_health_check() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/models"
+        return httpx.Response(200, json={"data": []})
+
+    client = AnthropicClient(
+        api_key="sk-ant-test",
+        base_url="http://anthropic.test/v1",
+        model="claude-test",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    try:
+        assert client.health_check() is True
+    finally:
+        client.close()
+
+
+def test_build_llm_client_supports_every_provider() -> None:
+    cases = [
+        (LLMProvider.OLLAMA, Secrets(llm_provider=LLMProvider.OLLAMA), OllamaClient),
+        (
+            LLMProvider.OPENAI,
+            Secrets(llm_provider=LLMProvider.OPENAI, openai_api_key="sk"),
+            OpenAIClient,
+        ),
+        (
+            LLMProvider.DEEPSEEK,
+            Secrets(llm_provider=LLMProvider.DEEPSEEK, deepseek_api_key="sk"),
+            OpenAIClient,
+        ),
+        (
+            LLMProvider.ANTHROPIC,
+            Secrets(llm_provider=LLMProvider.ANTHROPIC, anthropic_api_key="sk"),
+            AnthropicClient,
+        ),
+        (
+            LLMProvider.CUSTOM,
+            Secrets(llm_provider=LLMProvider.CUSTOM, custom_base_url="http://local/v1"),
+            OpenAIClient,
+        ),
+    ]
+    for provider, secrets, expected in cases:
+        client = build_llm_client(AppConfig(secrets=secrets))
+        assert isinstance(client, expected), provider
+        if client is not None:
+            client.close()
+
+
+def test_provider_metadata_and_missing_keys() -> None:
+    assert provider_info(LLMProvider.DEEPSEEK).requires_key is True
+    assert provider_info(LLMProvider.ANTHROPIC).api_style == "anthropic"
+    assert provider_info("unknown").provider is LLMProvider.OLLAMA
+
+    missing = Secrets(llm_provider=LLMProvider.ANTHROPIC).missing_for_run(
+        llm_enabled=True, alert_channels=[]
+    )
+    assert "ANTHROPIC_API_KEY" in missing
+
+    custom = Secrets(llm_provider=LLMProvider.CUSTOM).missing_for_run(
+        llm_enabled=True, alert_channels=[]
+    )
+    assert "CUSTOM_API_KEY" not in custom

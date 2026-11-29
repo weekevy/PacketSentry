@@ -19,7 +19,7 @@ from netsentinel.config.loader import (
     write_config,
     write_env,
 )
-from netsentinel.config.models import LLMProvider, Severity
+from netsentinel.config.models import LLMProvider, Secrets, Severity
 from netsentinel.errors import ConfigError
 
 
@@ -195,6 +195,28 @@ def test_first_run_detection(tmp_path: Path) -> None:
     assert is_first_run(env_path) is False
 
 
+def test_first_run_understands_additional_providers(tmp_path: Path) -> None:
+    env_path = tmp_path / ".env"
+
+    env_path.write_text("LLM_PROVIDER=deepseek\n", encoding="utf-8")
+    assert is_first_run(env_path) is True
+    env_path.write_text("LLM_PROVIDER=deepseek\nDEEPSEEK_API_KEY=sk\n", encoding="utf-8")
+    assert is_first_run(env_path) is False
+
+    env_path.write_text("LLM_PROVIDER=anthropic\n", encoding="utf-8")
+    assert is_first_run(env_path) is True
+    env_path.write_text("LLM_PROVIDER=anthropic\nANTHROPIC_API_KEY=sk-ant\n", encoding="utf-8")
+    assert is_first_run(env_path) is False
+
+    env_path.write_text("LLM_PROVIDER=custom\nCUSTOM_BASE_URL=http://local/v1\n", encoding="utf-8")
+    assert is_first_run(env_path) is True
+    env_path.write_text(
+        "LLM_PROVIDER=custom\nCUSTOM_BASE_URL=http://local/v1\nCUSTOM_MODEL=local\n",
+        encoding="utf-8",
+    )
+    assert is_first_run(env_path) is False
+
+
 def test_first_run_respects_environment_variables(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -230,6 +252,9 @@ def test_write_env_is_private_and_complete(tmp_path: Path) -> None:
     text = target.read_text(encoding="utf-8")
     assert "LLM_PROVIDER=openai" in text
     assert "OPENAI_API_KEY=sk-test" in text
+    assert "DEEPSEEK_API_KEY=" in text
+    assert "ANTHROPIC_API_KEY=" in text
+    assert "CUSTOM_MODEL=local-model" in text
     assert "TELEGRAM_BOT_TOKEN=" in text
 
 
@@ -270,3 +295,21 @@ def test_load_all_bundles_rules(tmp_path: Path) -> None:
     cfg, rules = load_all(config_path, env_path)
     assert cfg.capture.interface == "eth0"
     assert rules[0].name == "scan"
+
+
+def test_provider_settings_round_trip() -> None:
+    secrets = Secrets()
+    updated = secrets.with_provider_settings(
+        LLMProvider.DEEPSEEK,
+        api_key="sk-deepseek",
+        base_url="https://api.deepseek.com/v1",
+        model="deepseek-chat",
+    )
+
+    assert updated.llm_provider is LLMProvider.DEEPSEEK
+    assert updated.provider_settings() == (
+        "sk-deepseek",
+        "https://api.deepseek.com/v1",
+        "deepseek-chat",
+    )
+    assert updated.missing_for_run(llm_enabled=True, alert_channels=[]) == []

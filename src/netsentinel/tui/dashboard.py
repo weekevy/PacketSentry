@@ -10,9 +10,11 @@ from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
 
+from ..config.models import UITheme
 from ..storage.db import Database
+from .theme import apply_theme, resolve_theme, severity_style
 
-console = Console()
+console = Console(theme=resolve_theme(UITheme.DEFAULT))
 
 
 def build_dashboard_table(db: Database, limit: int = 20) -> Panel:
@@ -24,8 +26,8 @@ def build_dashboard_table(db: Database, limit: int = 20) -> Panel:
         for name in ("critical", "high", "medium", "low")
     )
 
-    table = Table(expand=True, show_lines=False)
-    table.add_column("Time", style="dim", width=8)
+    table = Table(expand=True, show_lines=False, header_style="table.header")
+    table.add_column("Time", style="muted", width=8)
     table.add_column("Severity", width=9)
     table.add_column("Detector", width=14)
     table.add_column("Source", width=18)
@@ -36,28 +38,29 @@ def build_dashboard_table(db: Database, limit: int = 20) -> Panel:
         table.add_row("—", "—", "—", "—", "No alerts yet")
     for row in rows:
         severity = str(row["final_severity"]).upper()
-        color = {
-            "LOW": "blue",
-            "MEDIUM": "yellow",
-            "HIGH": "bright_red",
-            "CRITICAL": "red",
-        }.get(severity, "white")
+        style = severity_style(severity)
         timestamp = str(row["created_at"])
         table.add_row(
             timestamp[11:19] if len(timestamp) >= 19 else timestamp,
-            f"[{color}]{severity}[/{color}]",
+            f"[{style}]{severity}[/{style}]",
             str(row["detector"]),
             str(row["src_ip"] or "—"),
             str(row["summary"]),
         )
 
     title = f"NetSentinel-AI — {total_alerts} alerts / {total_events} events   {summary}"
-    return Panel(table, title=title, border_style="cyan")
+    return Panel(table, title=title, border_style="accent")
 
 
-def run_dashboard(db_path: str | Path, refresh: float = 2.0) -> None:
+def run_dashboard(
+    db_path: str | Path,
+    refresh: float = 2.0,
+    *,
+    theme: str | UITheme = UITheme.DEFAULT,
+) -> None:
     """Refresh the dashboard until Ctrl+C."""
 
+    apply_theme(console, theme)
     db = Database(db_path)
     try:
         with Live(

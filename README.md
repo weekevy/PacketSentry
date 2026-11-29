@@ -20,7 +20,9 @@ alerts to Telegram, Discord, or the desktop.
 - [Architecture](#architecture)
 - [Quickstart: Docker](#quickstart-docker)
 - [Quickstart: native Python](#quickstart-native-python)
+- [Control center (TUI)](#control-center-tui)
 - [CLI reference](#cli-reference)
+- [Interactive settings menu](#interactive-settings-menu)
 - [Configuration](#configuration)
 - [Detection logic](#detection-logic)
 - [LLM output contract](#llm-output-contract)
@@ -41,10 +43,11 @@ alerts to Telegram, Discord, or the desktop.
 |---|---|
 | Capture | `tshark -T ek` streaming subprocess, Scapy `AsyncSniffer` fallback |
 | Detection | `port_scan`, `dns_tunnel`, `arp_spoof`, `traffic_spike` |
-| Analysis | Ollama (`/api/chat`) or any OpenAI-compatible (`/chat/completions`) |
+| Analysis | Ollama, OpenAI, Anthropic Claude, DeepSeek, or any OpenAI-compatible endpoint |
 | Alerts | Telegram Bot API, Discord webhook, desktop notifications |
 | Storage | SQLite (`data/netsentinel.db`) + append-only JSONL (`data/events.jsonl`) |
-| Setup | `rich` + `questionary` first-run wizard |
+| Control center | Full-screen Textual TUI: tabs, live status, start/stop/restart, logs |
+| Setup | `rich` + `questionary` first-run wizard and re-runnable settings menu |
 | Packaging | Docker/compose and a standard `pyproject.toml` venv path |
 | Tests | `pytest` with mocked HTTP transports and fixture packets |
 
@@ -90,8 +93,8 @@ JSON, NetSentinel-AI falls back to a conservative heuristic analysis.
                                         ▼
                          ┌─────────────────────────────┐
                          │  LLM analysis (optional)    │
-                         │  Ollama / OpenAI-compatible │
-                         │  strict JSON + validation   │
+                         │  Ollama/OpenAI/Claude/      │
+                         │  DeepSeek/custom + validate │
                          └──────────────┬──────────────┘
                                         │
              ┌──────────────────────────┼──────────────────────────┐
@@ -129,7 +132,8 @@ On the first run the container detects that no usable `.env` exists and drops
 into the interactive setup wizard. The wizard:
 
 1. Lists host interfaces and asks which one to monitor.
-2. Asks for Ollama or OpenAI and validates the provider health endpoint.
+2. Asks for Ollama, OpenAI, Anthropic Claude, DeepSeek, or a custom
+   OpenAI-compatible endpoint, then validates the provider health endpoint.
 3. Asks for Telegram/Discord/desktop channels and minimum alert severity.
 4. Writes `.env` (mode `0600`) and `config/config.yaml`.
 5. Offers to send a test alert.
@@ -144,6 +148,12 @@ If you prefer a one-off setup step:
 docker compose run --rm netsentinel setup
 docker compose up -d
 docker compose logs -f netsentinel
+```
+
+To use the full-screen control center instead of the headless daemon:
+
+```bash
+docker compose run --rm netsentinel tui
 ```
 
 ### Optional local LLM with Ollama
@@ -162,6 +172,9 @@ published Ollama port on localhost.
 ```bash
 # Config and dependency checks without making an LLM request
 docker compose run --rm netsentinel validate --offline
+
+# Inspect the effective configuration with secrets redacted
+docker compose run --rm netsentinel config --show
 
 # Replay the bundled fixture with the offline mock LLM
 docker compose run --rm netsentinel replay tests/fixtures/sample_packets.json --mock-llm
@@ -202,9 +215,18 @@ netsentinel setup
 # Validate everything (skip the provider call with --offline)
 netsentinel validate
 
-# Start monitoring
+# Open the full-screen control center (configure, start/stop/restart, logs)
+netsentinel tui
+
+# Or run the monitor headless (Docker / systemd style)
 netsentinel run
+
+# Change individual settings later without the TUI
+netsentinel config
 ```
+
+`make run` opens the control center; `make run-headless` starts the monitor
+without it.
 
 To run without the wizard, copy the example file and edit it:
 
@@ -231,12 +253,53 @@ Do not run the whole agent as root unless your environment requires it.
 
 ---
 
+## Control center (TUI)
+
+`make run` (or `netsentinel tui`) clears the terminal and opens a full-screen
+Textual application with tabbed windows:
+
+| Tab | Contents |
+|---|---|
+| Dashboard | Run state, PID, uptime, provider/model, interface, event/alert counts, recent alerts, Start/Stop/Restart/Validate buttons. |
+| Configuration | Provider/API, Capture, Detection (all thresholds), Alerts, Storage, and Appearance/theme. Save, Reload, and Validate in one place. |
+| Events | Recent alerts with severity, detector, source, destination, and summary. Refreshes every two seconds. |
+| Logs | Live monitor output, validation output, and a clear button. |
+
+Keyboard shortcuts:
+
+| Key | Action |
+|---|---|
+| `F5` | Start the monitor. |
+| `F6` | Stop the monitor. |
+| `F7` | Restart the monitor. |
+| `Ctrl+S` | Save the configuration to `config.yaml` and `.env`. |
+| `1` … `4` | Jump to Dashboard, Configuration, Events, or Logs. |
+| `q` | Stop the monitor and quit. |
+
+The monitor runs as a child process, so restart is clean and the UI stays
+responsive. The Configuration tab contains every static setting: API provider,
+key, base URL, model, timeout, capture interface, BPF filter, detector
+selection, thresholds, alert channels and secrets, storage paths, and theme.
+
+```bash
+make run                 # same as: netsentinel tui
+make run-headless        # same as: netsentinel run
+docker compose run --rm netsentinel tui
+```
+
+The TUI needs a real TTY. In scripts, systemd, or CI use `netsentinel run`
+instead.
+
+---
+
 ## CLI reference
 
 | Command | Purpose |
 |---|---|
 | `netsentinel setup` | Interactive first-run wizard. `--force` overwrites existing files. |
-| `netsentinel run` | Start capture/detect/analyze/alert loop. |
+| `netsentinel tui` | Full-screen control center: configuration, live status, start/stop/restart, events, and logs. |
+| `netsentinel config` | Interactive settings menu for capture, detection, LLM, alerts, storage, and theme. `--show`/`--json` print the redacted config; `--theme NAME` sets and saves a theme. |
+| `netsentinel run` | Headless capture/detect/analyze/alert loop (Docker, systemd, scripts). |
 | `netsentinel validate` | Validate config, rules, tshark/Scapy, interface, storage, channels, LLM. `--offline` skips the provider call. |
 | `netsentinel test-alert` | Send a synthetic alert through every configured channel. `--severity` selects the test severity. |
 | `netsentinel replay <file>` | Run detectors against a pcap/pcapng/JSON/JSONL file. `--mock-llm`, `--no-llm`, `--json`. |
@@ -248,12 +311,59 @@ Common options: `--config PATH`, `--env-file PATH`.
 Useful examples:
 
 ```bash
+netsentinel tui
 netsentinel replay tests/fixtures/sample_packets.json --mock-llm
 netsentinel replay capture.pcap --no-llm --json > events.json
 netsentinel run --interface eth0 --no-alerts
 netsentinel validate --offline
 netsentinel test-alert --severity critical
 ```
+
+---
+
+## Interactive settings menu
+
+`netsentinel setup` is the first-run wizard. After that, use `netsentinel config`
+to change individual settings without re-running the whole wizard:
+
+```bash
+netsentinel config
+```
+
+The menu edits the in-memory configuration and writes files only when you choose
+**Save and exit**:
+
+| Section | What it changes |
+|---|---|
+| Capture | Interface (picked from the host), BPF filter, window size, buffer cap. |
+| Detection | Enabled detectors, alert cooldown, and every detector threshold. |
+| LLM analysis | Provider (Ollama, OpenAI, Claude, DeepSeek, custom), model, base URL, API key, timeout, minimum severity. |
+| Alerts | Telegram/Discord/desktop channels, credentials, minimum alert severity. |
+| Storage | SQLite and JSONL paths. |
+| Appearance / theme | Terminal theme with an immediate preview. |
+| Show current settings | Effective config with secrets shown as `set`/`missing`. |
+
+Available themes: `default`, `dark`, `light`, `mono`, and `cyber`. The choice is
+stored in `config.yaml` under `ui.theme` and applies to the setup wizard,
+validation output, replay tables, and the dashboard.
+
+Non-interactive equivalents:
+
+```bash
+netsentinel config --show              # redacted YAML
+netsentinel config --show --json       # machine-readable JSON
+netsentinel config --theme cyber       # set and save a theme
+```
+
+Inside Docker:
+
+```bash
+docker compose run --rm netsentinel config
+docker compose run --rm netsentinel config --show
+```
+
+The interactive menu needs a TTY. Use `--show` or edit `config/config.yaml` and
+`.env` directly in scripts and CI.
 
 ---
 
@@ -280,14 +390,31 @@ Path overrides are available for packaged or container deployments:
 
 ### `.env`
 
+Provider wire formats:
+
+- **Ollama** — `/api/chat` with `format: "json"`.
+- **OpenAI / DeepSeek / Custom** — `/chat/completions`, with a text-mode retry
+  when a server rejects `response_format`.
+- **Anthropic Claude** — `/v1/messages` with the `x-api-key` and
+  `anthropic-version` headers.
+
 | Key | Default | Notes |
 |---|---|---|
-| `LLM_PROVIDER` | `ollama` | `ollama` or `openai`. |
+| `LLM_PROVIDER` | `ollama` | `ollama`, `openai`, `deepseek`, `anthropic`, or `custom`. |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server root. |
 | `OLLAMA_MODEL` | `mistral` | Any model pulled into Ollama. |
 | `OPENAI_API_KEY` | empty | Required for `openai`. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Works with vLLM, LM Studio, OpenRouter, etc. |
 | `OPENAI_MODEL` | `gpt-4o-mini` | Provider-specific model id. |
+| `DEEPSEEK_API_KEY` | empty | Required for `deepseek`. |
+| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com/v1` | DeepSeek OpenAI-compatible root. |
+| `DEEPSEEK_MODEL` | `deepseek-chat` | DeepSeek model id. |
+| `ANTHROPIC_API_KEY` | empty | Required for `anthropic` (Claude). |
+| `ANTHROPIC_BASE_URL` | `https://api.anthropic.com/v1` | Anthropic Messages API root. |
+| `ANTHROPIC_MODEL` | `claude-3-5-sonnet-latest` | Claude model id. |
+| `CUSTOM_API_KEY` | empty | Optional for local `custom` endpoints. |
+| `CUSTOM_BASE_URL` | `http://localhost:8000/v1` | Any OpenAI-compatible endpoint. |
+| `CUSTOM_MODEL` | `local-model` | Model served by the custom endpoint. |
 | `TELEGRAM_BOT_TOKEN` | empty | From `@BotFather`. |
 | `TELEGRAM_CHAT_ID` | empty | Target chat/channel id. |
 | `DISCORD_WEBHOOK_URL` | empty | Server settings → Integrations → Webhooks. |
@@ -320,6 +447,7 @@ Path overrides are available for packaged or container deployments:
 | `alerts` | `min_severity` | `medium` | Minimum final severity to dispatch. |
 | `storage` | `db_path` | `data/netsentinel.db` | SQLite path. |
 | `storage` | `jsonl_path` | `data/events.jsonl` | Raw event JSONL path. |
+| `ui` | `theme` | `default` | Terminal theme: `default`, `dark`, `light`, `mono`, or `cyber`. |
 
 ### `config/detection_rules.json`
 
@@ -505,12 +633,18 @@ make typecheck   # mypy
 The suite:
 
 - Exercises every detector against positive and negative fixtures.
-- Mocks Ollama/OpenAI with `httpx.MockTransport`; no network calls.
+- Mocks every provider with `httpx.MockTransport`; no network calls.
 - Validates config precedence, secret handling, and atomic writers.
 - Covers SQLite/JSONL persistence, alert rendering, and the monitor pipeline.
 - Runs the full replay pipeline against the bundled fixture with the mock LLM.
 - Exercises tshark EK and flat-fixture packet normalization.
-- Drives the setup wizard with mocked prompts and verifies the written files.
+- Drives the setup wizard and settings menu with mocked prompts, and verifies
+  the written files, secret redaction, and theme persistence.
+- Renders every built-in theme to confirm all themed markup resolves.
+- Covers Ollama, OpenAI, Anthropic Claude, DeepSeek, and custom
+  OpenAI-compatible provider wiring with mocked HTTP transports.
+- Mounts the Textual control center headlessly and verifies tab switching,
+  provider fields, theme changes, and configuration saving.
 
 CI-safe environment variables are cleared per test; tests never read your real
 `.env` or provider keys.
@@ -543,6 +677,21 @@ keep the default base URL.
 **LLM analysis falls back to heuristic**  
 Check `netsentinel validate` (without `--offline`). Provider errors are logged
 and downgraded without stopping capture.
+
+**The control center will not start the monitor**  
+The TUI blocks Start until provider credentials and enabled alert channels are
+configured. Open the Configuration tab, fill in the provider and any channel
+secrets, press `Ctrl+S`, then `F5`. `netsentinel validate` shows exactly what is
+missing.
+
+**The TUI is garbled or has no colors**  
+Use a modern terminal with 256-color support and run `netsentinel tui` from a
+real TTY (not a pipe). `make run-headless` is the non-interactive path.
+
+**DeepSeek, Claude, or a custom endpoint returns 401/404**  
+Check the provider's `*_BASE_URL` and model id. Claude uses
+`https://api.anthropic.com/v1`; DeepSeek uses `https://api.deepseek.com/v1`.
+Custom endpoints must expose an OpenAI-compatible `/chat/completions` path.
 
 **No alerts arrive**  
 Run `netsentinel test-alert`. Confirm the channel is listed in
@@ -603,22 +752,26 @@ Read [SECURITY.md](SECURITY.md) for reporting and hardening guidance.
 │   ├── config/{loader,models}.py
 │   ├── capture/{tshark_runner,packet_parser}.py
 │   ├── detectors/{base,port_scan,dns_tunnel,arp_spoof,traffic_spike,registry}.py
-│   ├── llm/{base,ollama_client,openai_client,prompts}.py
+│   ├── llm/{base,ollama_client,openai_client,anthropic_client,prompts,providers}.py
 │   ├── alerts/{base,telegram,discord,desktop}.py
 │   ├── storage/{db,events}.py
-│   ├── tui/{setup_wizard,dashboard}.py
+│   ├── tui/{app,setup_wizard,config_menu,dashboard,theme}.py
+│   ├── tui/app.tcss
 │   └── utils/logger.py
 ├── tests/
 │   ├── fixtures/sample_packets.json
 │   ├── conftest.py
 │   ├── test_config_loader.py
+│   ├── test_config_menu.py
 │   ├── test_detectors.py
 │   ├── test_llm_clients.py
 │   ├── test_monitor.py
 │   ├── test_packet_parser.py
 │   ├── test_replay.py
 │   ├── test_setup_wizard.py
-│   └── test_storage_and_alerts.py
+│   ├── test_storage_and_alerts.py
+│   ├── test_theme.py
+│   └── test_tui.py
 └── scripts/
     ├── entrypoint.sh
     └── install_tshark.sh

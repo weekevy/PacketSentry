@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "netsentinel-ai"
-version = "0.1.0"
+version = "0.2.0"
 description = "LLM-assisted network security monitoring agent with tshark capture, deterministic detectors, and pluggable alerts."
 readme = "README.md"
 license = "MIT"
@@ -30,6 +30,7 @@ dependencies = [
   "typer>=0.12,<1",
   "rich>=13.7,<15",
   "questionary>=2.0,<3",
+  "textual>=1.0,<2",
   "scapy>=2.5,<3",
 ]
 
@@ -49,7 +50,7 @@ netsentinel = "netsentinel.cli:app"
 where = ["src"]
 
 [tool.setuptools.package-data]
-netsentinel = ["py.typed"]
+netsentinel = ["py.typed", "tui/*.tcss"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

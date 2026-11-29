@@ -1,0 +1,99 @@
+Screen {
+    layout: vertical;
+}
+
+#tabs {
+    height: 1fr;
+}
+
+#config-tabs {
+    height: 1fr;
+}
+
+#status-card {
+    height: auto;
+    margin: 1 1 0 1;
+    padding: 1 2;
+    border: round $accent;
+    background: $panel;
+}
+
+.button-row {
+    height: auto;
+    margin: 1;
+}
+
+.button-row Button {
+    margin-right: 1;
+}
+
+DataTable {
+    height: 1fr;
+    margin: 0 1 1 1;
+}
+
+#log-view {
+    height: 1fr;
+    margin: 0 1 1 1;
+    border: round $panel;
+    background: $surface;
+}
+
+.config-form {
+    padding: 1 2;
+}
+
+.config-form Label {
+    margin-top: 1;
+    color: $text-muted;
+}
+
+.config-form Input {
+    width: 100%;
+}
+
+.config-form Select {
+    width: 100%;
+}
+
+.config-form SelectionList {
+    height: auto;
+    max-height: 10;
+    border: round $panel;
+    padding: 0 1;
+}
+
+.section-title {
+    text-style: bold;
+    color: $accent;
+    margin-top: 1;
+}
+
+.hint {
+    color: $text-muted;
+    margin-bottom: 1;
+}
+
+.inline-field {
+    height: auto;
+    align: left middle;
+}
+
+.inline-label {
+    width: 12;
+    margin-top: 0;
+    content-align: left middle;
+}
+
+#config-actions {
+    height: auto;
+    padding: 1 2;
+    border-top: solid $panel;
+}
+
+#status-bar {
+    height: 1;
+    background: $panel;
+    color: $text-muted;
+    padding: 0 1;
+}
