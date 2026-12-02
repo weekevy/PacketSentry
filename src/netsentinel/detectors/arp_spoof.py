@@ -11,6 +11,24 @@ from ..capture.packet_parser import Packet
 from ..config.models import Severity
 from .base import Detector, Event
 
+_INVALID_ARP_IPS = {"0.0.0.0", "255.255.255.255", "::"}
+_BROADCAST_MACS = {"ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00"}
+
+
+def _valid_arp_source(ip: str | None, mac: str | None) -> bool:
+    if not ip or not mac or ip in _INVALID_ARP_IPS:
+        return False
+    if ip.startswith(("224.", "239.")):
+        return False
+    normalized = mac.lower().replace("-", ":")
+    if normalized in _BROADCAST_MACS:
+        return False
+    try:
+        first_octet = int(normalized.split(":", 1)[0], 16)
+    except ValueError:
+        return False
+    return not (first_octet & 1)
+
 
 class ArpSpoofDetector(Detector):
     """Detect conflicting ARP bindings within and across windows."""
@@ -32,7 +50,8 @@ class ArpSpoofDetector(Detector):
         arp_packets = [
             packet
             for packet in self._packets(window)
-            if packet.is_arp and packet.src_ip and packet.src_mac
+            if packet.is_arp
+            and _valid_arp_source(packet.src_ip, packet.src_mac)
         ]
         if not arp_packets:
             return []

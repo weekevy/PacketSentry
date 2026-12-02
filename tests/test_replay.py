@@ -33,7 +33,15 @@ def test_replay_fixture_fires_all_detectors_with_mock_llm(tmp_path: Path) -> Non
 
     assert result.packet_count == 61
     assert result.window_count == 1
-    assert set(result.detectors) == {"port_scan", "dns_tunnel", "arp_spoof", "traffic_spike"}
+    assert set(result.detectors) == {
+        "port_scan",
+        "dns_tunnel",
+        "arp_spoof",
+        "traffic_spike",
+        "wifi_deauth",
+        "router_admin",
+        "beaconing",
+    }
     assert result.mode.startswith("mock")
 
     fired = {item.event.detector for item in result.items}

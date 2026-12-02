@@ -2,7 +2,7 @@
 
 **LLM-assisted network security monitoring for networks you own or administer.**
 
-NetSentinel-AI captures traffic with `tshark` (Scapy fallback), runs four
+NetSentinel-AI captures traffic with `tshark` (Scapy fallback), runs seven
 deterministic detectors over a rolling window, asks a local or remote LLM to
 explain suspicious events, stores everything in SQLite/JSONL, and pushes
 alerts to Telegram, Discord, or the desktop.
@@ -42,7 +42,7 @@ alerts to Telegram, Discord, or the desktop.
 | Capability | Implementation |
 |---|---|
 | Capture | `tshark -T ek` streaming subprocess, Scapy `AsyncSniffer` fallback |
-| Detection | `port_scan`, `dns_tunnel`, `arp_spoof`, `traffic_spike` |
+| Detection | `port_scan`, `dns_tunnel`, `arp_spoof`, `traffic_spike`, `wifi_deauth`, `router_admin`, `beaconing` |
 | Analysis | Ollama, OpenAI, Anthropic Claude, DeepSeek, or any OpenAI-compatible endpoint |
 | Alerts | Telegram Bot API, Discord webhook, desktop notifications |
 | Storage | SQLite (`data/netsentinel.db`) + append-only JSONL (`data/events.jsonl`) |
@@ -256,14 +256,73 @@ Do not run the whole agent as root unless your environment requires it.
 ## Control center (TUI)
 
 `make run` (or `netsentinel tui`) clears the terminal and opens a full-screen
-Textual application with tabbed windows:
+Textual application with a pure black OLED theme, a compact status bar at the
+top, tabbed windows, and a compact action bar at the bottom right.
 
 | Tab | Contents |
 |---|---|
-| Dashboard | Run state, PID, uptime, provider/model, interface, event/alert counts, recent alerts, Start/Stop/Restart/Validate buttons. |
-| Configuration | Provider/API, Capture, Detection (all thresholds), Alerts, Storage, and Appearance/theme. Save, Reload, and Validate in one place. |
-| Events | Recent alerts with severity, detector, source, destination, and summary. Refreshes every two seconds. |
+| Threats | Recent detector alerts and LLM review findings in one timeline, using the full window height. Run state, provider/model, interface, and counts live in the top status bar. |
+| Packets | Live raw tshark packet feed with time, protocol, source, destination, bytes, and the Wireshark info column. Starts automatically on launch. A Filter popup narrows the feed to matching traffic (e.g. an IP, `http`, `GET`, `dns`). |
+| Review | Live LLM review of five-second flow batches. Suspicious flows show severity, confidence, summary, and the exact flow/IP/packet evidence. |
+| Traffic | Rolling 120-second analytics: throughput, top talkers, protocol mix, external destinations, beaconing candidates, and upload/download asymmetry. |
+| Configuration | API, Capture, Detection (all thresholds), Alerts, Storage, and Appearance/theme. Save, Reload, and Validate in one place. |
 | Logs | Live monitor output, validation output, and a clear button. |
+
+The top bar is a one-line status strip with no box or title bar. Run state sits
+on the left; provider, interface, and counters are aligned on the right. The
+Packets tab starts a separate tshark preview automatically so real packet data
+is visible immediately; use Start, Stop, Pause, and Clear to control it.
+
+Every five seconds the Review service aggregates packets into flows and scores
+them locally first. A flow is sent to the configured LLM provider only when its
+deterministic score crosses the review threshold, which keeps normal mDNS, SSDP,
+ARP, and HTTPS chatter from spending tokens. If the model finds nothing
+suspicious, the Review status says clean and nothing else happens. If it finds
+something suspicious, the Review tab adds a row with severity, confidence,
+summary, and the exact flow/IP/packet lines; colors the row; rings the bell; and
+shows a notification. Use TP or FP to store operator feedback in SQLite for future tuning. Disable LLM analysis in Configuration to
+stop live review entirely.
+
+Flow scoring covers:
+
+- port scans and network sweeps
+- authentication brute force against SSH, RDP, SMB, FTP, and Telnet
+- SYN, RST, and ICMP floods
+- high-entropy DNS and TXT/NULL/ANY bursts
+- ARP/MAC conflicts
+- deauthentication floods
+- external access to sensitive ports
+- large one-way outbound transfers
+
+False-positive controls:
+
+- weak single signals stay below the review threshold
+- strong signals need a score of 25 or more before the LLM is called
+- the prompt excludes normal CDN HTTPS, backups, updates, mDNS, SSDP, DHCP,
+  ARP, and NTP
+- a Review finding needs supporting evidence and at least 0.5 confidence
+
+The bottom bar keeps the key hints on the left and swaps the action buttons
+when you change sections:
+
+- Threats: Start, Stop, Restart, Check, Clear (wipes stored alerts + review findings)
+- Traffic: Start, Stop, Restart, Check
+- Packets: Start, Stop, Pause, Filter, Clear
+- Review: Review, Clear, TP, FP
+- Configuration: Save, Load, Check, plus Def, Test, All for API or Scan for Capture
+- Logs: Clear
+
+Action buttons are flat and borderless with a subtle fill on hover/focus.
+Configuration labels, inputs, selects, and buttons use a compact bordered style.
+Tab switching is instant; animations are disabled.
+
+Themes:
+
+- `default` — pure black OLED with cyan accents.
+- `dark` — Tokyo Night.
+- `light` — light terminal palette.
+- `mono` — accessible, no color.
+- `cyber` — neon green and magenta.
 
 Keyboard shortcuts:
 
@@ -273,13 +332,56 @@ Keyboard shortcuts:
 | `F6` | Stop the monitor. |
 | `F7` | Restart the monitor. |
 | `Ctrl+S` | Save the configuration to `config.yaml` and `.env`. |
-| `1` … `4` | Jump to Dashboard, Configuration, Events, or Logs. |
+| `1` … `6` | Jump to Threats, Packets, Review, Traffic, Configuration, or Logs. |
 | `q` | Stop the monitor and quit. |
 
 The monitor runs as a child process, so restart is clean and the UI stays
 responsive. The Configuration tab contains every static setting: API provider,
 key, base URL, model, timeout, capture interface, BPF filter, detector
 selection, thresholds, alert channels and secrets, storage paths, and theme.
+
+The Capture tab lists only physical interfaces: the laptop Ethernet/Wi-Fi
+adapters plus USB-backed adapters. Loopback, Docker bridges, veth pairs, and VPN
+tunnels are hidden. It detects USB adapters through sysfs and shows their
+vendor/product names, for example `wlx... · USB: Realtek 802.11n NIC`. Use the
+Scan button after plugging one in. The same information is available
+from `netsentinel interfaces` (`--all` shows virtual interfaces too).
+
+**A note on visibility:** a Wi-Fi adapter in *managed* mode (the default) only
+hands the kernel your own unicast traffic plus broadcasts such as ARP and DHCP.
+That means detectors "only see what you do", not what other devices are doing.
+NetSentinel warns about this in the TUI and in `netsentinel validate --offline`.
+To monitor the whole segment, use the **Monitor** button on the Capture tab (or
+`netsentinel monitor-mode <iface>`), or capture on a wired/mirrored (SPAN)
+interface.
+
+**RTL8188EUS adapters** (TP-Link TL-WN722N v2/v3 and similar) ship with the
+in-tree `rtl8xxxu` driver, which does not expose monitor mode. The Monitor
+button detects this and automatically rebinds the USB device to the `8188eu`
+driver before switching to monitor mode, so monitor mode works without manual
+driver juggling. The driver stays on `8188eu` afterward.
+
+After entering monitor mode, a **Choose a network** popup scans for nearby
+access points (`iw dev <iface> scan`) and lists their SSID, channel, BSSID, and
+signal. Pick one to lock the adapter to that channel — a monitor-mode radio
+listens to a single channel at a time, so this targets the network you actually
+want to watch. Skip keeps the current channel. The same is available from
+`netsentinel monitor-mode <iface>` (see `--status`).
+
+The API tab has Test connection for the active provider and Test all
+providers for a parallel check of Ollama, OpenAI, Anthropic Claude, DeepSeek, and
+Custom. Missing keys and unreachable endpoints are shown inline. The CLI
+equivalent is `netsentinel providers --check`.
+
+New alerts appear in the Threats tab, color the entire row red for high/critical
+findings, flash the alert count in the top bar, play the terminal bell, and show
+a notification toast. Detected events still trigger a toast even when alert
+delivery is disabled or suppressed by the cooldown. The Threats tab shows every
+severity — low, medium, high, and critical — in one merged timeline of detector
+alerts and LLM review findings. Use the Clear button on the Threats tab to wipe
+stored alerts and review findings; they otherwise persist in SQLite across
+restarts. The Traffic tab summarizes the last 120 seconds instead of listing
+individual events.
 
 ```bash
 make run                 # same as: netsentinel tui
@@ -300,10 +402,13 @@ instead.
 | `netsentinel tui` | Full-screen control center: configuration, live status, start/stop/restart, events, and logs. |
 | `netsentinel config` | Interactive settings menu for capture, detection, LLM, alerts, storage, and theme. `--show`/`--json` print the redacted config; `--theme NAME` sets and saves a theme. |
 | `netsentinel run` | Headless capture/detect/analyze/alert loop (Docker, systemd, scripts). |
-| `netsentinel validate` | Validate config, rules, tshark/Scapy, interface, storage, channels, LLM. `--offline` skips the provider call. |
+| `netsentinel validate` | Validate config, rules, tshark/Scapy, capture permissions, interface, storage, channels, LLM. `--offline` skips the provider call. |
 | `netsentinel test-alert` | Send a synthetic alert through every configured channel. `--severity` selects the test severity. |
 | `netsentinel replay <file>` | Run detectors against a pcap/pcapng/JSON/JSONL file. `--mock-llm`, `--no-llm`, `--json`. |
 | `netsentinel dashboard` | Live `rich` view of recent alerts from SQLite. `--db`, `--refresh`. |
+| `netsentinel interfaces` | List physical and USB-backed interfaces with addresses and adapter names. `--all` includes loopback/Docker/virtual interfaces. |
+| `netsentinel monitor-mode <iface>` | Enter monitor mode on a wireless interface (`--off` to revert, `--status` to report). Rebinds RTL8188EUS adapters to the `8188eu` driver first. Needs root. |
+| `netsentinel providers` | List every LLM provider. `--check` tests all configured API keys and endpoints; `--json`, `--strict`. |
 | `netsentinel version` | Print the version. |
 
 Common options: `--config PATH`, `--env-file PATH`.
@@ -312,6 +417,8 @@ Useful examples:
 
 ```bash
 netsentinel tui
+netsentinel interfaces
+netsentinel providers --check
 netsentinel replay tests/fixtures/sample_packets.json --mock-llm
 netsentinel replay capture.pcap --no-llm --json > events.json
 netsentinel run --interface eth0 --no-alerts
@@ -343,9 +450,10 @@ The menu edits the in-memory configuration and writes files only when you choose
 | Appearance / theme | Terminal theme with an immediate preview. |
 | Show current settings | Effective config with secrets shown as `set`/`missing`. |
 
-Available themes: `default`, `dark`, `light`, `mono`, and `cyber`. The choice is
-stored in `config.yaml` under `ui.theme` and applies to the setup wizard,
-validation output, replay tables, and the dashboard.
+Available themes: `default` (cyan accents; pure black OLED in the control
+center), `dark`, `light`, `mono`, and `cyber`. The choice is stored in
+`config.yaml` under `ui.theme` and applies to the setup wizard, validation
+output, replay tables, and the dashboard.
 
 Non-interactive equivalents:
 
@@ -427,7 +535,7 @@ Provider wire formats:
 | `capture` | `bpf_filter` | `ip or arp` | BPF filter passed to tshark/Scapy. Empty disables it. |
 | `capture` | `window_seconds` | `10` | Analysis window length. |
 | `capture` | `buffer_size` | `5000` | Max packets per window; processed early when full. |
-| `detection` | `enabled` | all four | Detector names to run. |
+| `detection` | `enabled` | all seven | Detector names to run. |
 | `detection` | `cooldown_seconds` | `60` | Suppress repeat alerts for the same detector/src/dst. |
 | `detection.thresholds` | `port_scan_unique_ports` | `20` | Distinct destination ports to flag. |
 | | `port_scan_window_seconds` | `5` | Sliding window for the port count. |
@@ -440,6 +548,14 @@ Provider wire formats:
 | | `traffic_spike_multiplier` | `2.0` | Required multiple of the rolling baseline. |
 | | `traffic_spike_min_bytes` | `100000` | Ignore tiny windows. |
 | | `traffic_spike_baseline_windows` | `5` | Baseline history depth. |
+| | `wifi_deauth_min_frames` | `5` | Deauth/disassoc frames needed in a burst. |
+| | `wifi_deauth_window_seconds` | `10` | Burst window for deauth detection. |
+| | `router_admin_ip` | empty | Router IP; empty auto-detects the default gateway. |
+| | `router_admin_ports` | `22,23,80,443,...` | Admin/login ports on the router. |
+| | `router_admin_min_attempts` | `1` | Attempts needed before a critical event. |
+| | `beaconing_min_beacons` | `6` | Contacts needed before a flow is flagged as beaconing. |
+| | `beaconing_max_interval_seconds` | `120` | Largest accepted mean beacon interval. |
+| | `beaconing_max_jitter` | `0.35` | Max relative jitter (`stdev/mean`) for a regular cadence. |
 | `llm` | `enabled` | `true` | Toggle LLM enrichment. |
 | `llm` | `min_severity_to_analyze` | `low` | Events below this skip the LLM. |
 | `llm` | `timeout_seconds` | `30` | Provider request timeout. |
@@ -507,6 +623,62 @@ the rate is at least `traffic_spike_bytes_per_sec` **and** at least
 `traffic_spike_multiplier` times the source's rolling baseline (once a baseline
 exists). A minimum byte count avoids firing on tiny windows.
 
+### `wifi_deauth`
+
+Detects 802.11 deauthentication and disassociation floods. Fires when one
+transmitter sends at least `wifi_deauth_min_frames` frames toward the same BSSID
+inside `wifi_deauth_window_seconds`.
+
+This detector requires a monitor-mode interface and a BPF filter that admits
+802.11 management frames. A normal managed Wi-Fi interface cannot see deauth
+frames from other clients, and the default `ip or arp` filter excludes them.
+
+On Linux:
+
+```bash
+sudo airmon-ng start wlx306893553503
+# use the resulting monitor interface, e.g. wlx306893553503mon
+netsentinel config    # select it and clear the BPF filter
+make run
+```
+
+Monitor mode usually disconnects the adapter from its normal network, so use a
+dedicated adapter or expect the host to lose Wi-Fi while capturing.
+
+### `router_admin`
+
+Critical detector for access or login attempts against the router admin
+interface. It auto-detects the gateway for the selected capture interface, so
+`192.168.1.1`, `192.168.0.1`, `10.0.0.1`, or any other router address works
+without editing the config.
+
+It watches traffic from clients to the gateway on admin ports:
+
+- HTTP/HTTPS web UI
+- SSH and Telnet
+- common alternate admin ports such as 8000, 8008, 8080, 8443, 8888, 5000,
+  and 10443
+
+Login-ish paths such as `/login`, `/admin`, `/cgi-bin`, `/goform`, and `/setup`
+are included in the event details. These alerts are **critical** and appear in
+the Threats tab immediately (subject to the normal cooldown). Set
+`router_admin_ip` manually if the router is not the default gateway.
+
+### `beaconing`
+
+Detects hosts that contact an external destination on a fixed schedule — a
+classic command-and-control (C2) or periodic-exfiltration signal. It groups
+traffic by `(source, destination, port, protocol)`, accumulates timestamps
+across windows, and fires when the intervals are regular enough:
+
+- at least `beaconing_min_beacons` contacts (default 6)
+- mean interval within `beaconing_max_interval_seconds` (default 120)
+- relative jitter (`stdev / mean`) at or below `beaconing_max_jitter`
+  (default 0.35)
+
+Internal destinations are ignored, so normal LAN polling does not fire. These
+alerts are **medium** severity.
+
 Each detector returns `Event` objects:
 
 ```json
@@ -532,7 +704,7 @@ strips optional markdown fences, and downgrades unparseable responses to
 ```json
 {
   "severity": "low|medium|high|critical",
-  "category": "port_scan|dns_tunnel|arp_spoof|traffic_spike|other",
+  "category": "port_scan|dns_tunnel|arp_spoof|traffic_spike|wifi_deauth|router_admin|beaconing|other",
   "summary": "one-sentence plain-English description",
   "evidence": ["bullet 1", "bullet 2"],
   "recommended_action": "what the operator should do",
@@ -567,7 +739,7 @@ similar strings.
 ## Replay fixtures
 
 `tests/fixtures/sample_packets.json` contains 61 synthetic packets that trigger
-all four detectors:
+the four IP-level detectors:
 
 ```bash
 netsentinel replay tests/fixtures/sample_packets.json --mock-llm
@@ -645,6 +817,19 @@ The suite:
   OpenAI-compatible provider wiring with mocked HTTP transports.
 - Mounts the Textual control center headlessly and verifies tab switching,
   provider fields, theme changes, and configuration saving.
+- Parses fake USB sysfs data to verify adapter-name detection.
+- Verifies full-row severity colors for alert and review rows.
+- Verifies packet-batch prompt construction, suspicion thresholds, and Review
+  table insertion with a fake LLM client.
+- Checks all-provider diagnostics, including missing keys and healthy clients.
+- Scores aggregated flows and verifies port scans, network sweeps, brute force,
+  RST floods, DNS TXT bursts, ARP conflicts, deauth floods, outbound transfers,
+  and clean-traffic pre-filter behavior.
+- Stores Review true-positive/false-positive labels in SQLite.
+- Tests rolling traffic analytics: top talkers, protocol mix, external
+  destinations, beaconing candidates, and upload/download asymmetry.
+- Tests router-admin login detection, critical severity, and automatic gateway
+  discovery.
 
 CI-safe environment variables are cleared per test; tests never read your real
 `.env` or provider keys.
@@ -658,8 +843,26 @@ Run `sudo ./scripts/install_tshark.sh`, or install `tshark` from your package
 manager. Without it, the Scapy fallback is used automatically.
 
 **`tshark` exits with a permissions error**  
-Grant capture capabilities to `dumpcap` or add your user to the `wireshark`
-group. In Docker, compose already adds `NET_RAW`/`NET_ADMIN`.
+Typical symptom: the monitor starts, stops after one second, and the log shows
+`Couldn't run /usr/bin/dumpcap in child process: Permission denied`.
+
+Run the capture-permission fix once:
+
+```bash
+make fix-capture          # same as: sudo ./scripts/install_tshark.sh
+```
+
+The script grants `dumpcap` the `cap_net_raw` and `cap_net_admin`
+capabilities, adds your user to the `wireshark` group, and applies an ACL so it
+works immediately without a logout. Verify with:
+
+```bash
+netsentinel validate --offline   # capture should now be PASS
+netsentinel interfaces
+```
+
+In Docker, compose already adds `NET_RAW`/`NET_ADMIN`, so live capture works
+without host changes.
 
 **No packets on the chosen interface**  
 Check `ip addr` and `ip route`. In Docker, `network_mode: host` only exposes
@@ -751,7 +954,8 @@ Read [SECURITY.md](SECURITY.md) for reporting and hardening guidance.
 │   ├── errors.py
 │   ├── config/{loader,models}.py
 │   ├── capture/{tshark_runner,packet_parser}.py
-│   ├── detectors/{base,port_scan,dns_tunnel,arp_spoof,traffic_spike,registry}.py
+│   ├── analysis/{flows,traffic}.py
+│   ├── detectors/{base,port_scan,dns_tunnel,arp_spoof,traffic_spike,wifi_deauth,router_admin,beaconing,registry}.py
 │   ├── llm/{base,ollama_client,openai_client,anthropic_client,prompts,providers}.py
 │   ├── alerts/{base,telegram,discord,desktop}.py
 │   ├── storage/{db,events}.py
@@ -771,6 +975,7 @@ Read [SECURITY.md](SECURITY.md) for reporting and hardening guidance.
 │   ├── test_setup_wizard.py
 │   ├── test_storage_and_alerts.py
 │   ├── test_theme.py
+│   ├── test_traffic.py
 │   └── test_tui.py
 └── scripts/
     ├── entrypoint.sh

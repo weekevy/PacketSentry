@@ -90,3 +90,43 @@ def test_wizard_writes_env_and_config(tmp_path: Path, monkeypatch: object) -> No
     assert reloaded.secrets.ollama_model == "mistral"
     raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     assert "secrets" not in raw
+
+
+def test_usb_adapter_name_from_sysfs(tmp_path: Path) -> None:
+    from netsentinel.tui.setup_wizard import _usb_adapter_name
+
+    sysfs = tmp_path / "net"
+    usb_device = tmp_path / "usb" / "1-2"
+    usb_device.mkdir(parents=True)
+    (usb_device / "idVendor").write_text("0bda\n", encoding="utf-8")
+    (usb_device / "idProduct").write_text("8153\n", encoding="utf-8")
+    (usb_device / "manufacturer").write_text("Realtek\n", encoding="utf-8")
+    (usb_device / "product").write_text("RTL8153 Gigabit Ethernet\n", encoding="utf-8")
+
+    interface_dir = usb_device / "1-2:1.0"
+    interface_dir.mkdir()
+    interface = sysfs / "usb0"
+    interface.mkdir(parents=True)
+    (interface / "device").symlink_to(interface_dir)
+
+    assert _usb_adapter_name("usb0", sysfs) == "Realtek RTL8153 Gigabit Ethernet"
+
+    plain = sysfs / "eth0"
+    plain.mkdir(parents=True)
+    (plain / "device").mkdir()
+    assert _usb_adapter_name("eth0", sysfs) == ""
+
+
+def test_physical_interface_filtering(tmp_path: Path) -> None:
+    from netsentinel.tui.setup_wizard import _is_physical_interface
+
+    sysfs = tmp_path / "net"
+    (sysfs / "eth0" / "device").mkdir(parents=True)
+    (sysfs / "wlan0mon" / "phy80211").mkdir(parents=True)
+    (sysfs / "docker0").mkdir(parents=True)
+    (sysfs / "lo").mkdir(parents=True)
+
+    assert _is_physical_interface("eth0", sysfs) is True
+    assert _is_physical_interface("wlan0mon", sysfs) is True
+    assert _is_physical_interface("docker0", sysfs) is False
+    assert _is_physical_interface("lo", sysfs) is False

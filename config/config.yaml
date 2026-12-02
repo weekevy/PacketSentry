@@ -1,6 +1,6 @@
 # NetSentinel-AI runtime configuration.
 capture:
-  interface: wlp4s0
+  interface: wlx306893553503
   bpf_filter: ip or arp
   window_seconds: 10.0
   buffer_size: 5000
@@ -10,6 +10,9 @@ detection:
   - dns_tunnel
   - arp_spoof
   - traffic_spike
+  - wifi_deauth
+  - router_admin
+  - beaconing
   cooldown_seconds: 60.0
   thresholds:
     port_scan_unique_ports: 20
@@ -23,15 +26,26 @@ detection:
     traffic_spike_multiplier: 2.0
     traffic_spike_min_bytes: 100000
     traffic_spike_baseline_windows: 5
+    wifi_deauth_min_frames: 5
+    wifi_deauth_window_seconds: 10.0
+    router_admin_ip: ''
+    router_admin_ports: 22,23,80,443,8000,8008,8080,8443,8888,5000,10443
+    router_admin_min_attempts: 1
+    beaconing_min_beacons: 6
+    beaconing_max_interval_seconds: 120.0
+    beaconing_max_jitter: 0.35
+    beaconing_max_tracked_flows: 2000
+    beaconing_max_samples: 200
 llm:
   enabled: true
-  min_severity_to_analyze: low
+  min_severity_to_analyze: medium
   timeout_seconds: 30.0
 alerts:
-  enabled: []
+  enabled:
+  - desktop
   min_severity: medium
 storage:
   db_path: data/netsentinel.db
   jsonl_path: data/events.jsonl
 ui:
-  theme: cyber
+  theme: mono

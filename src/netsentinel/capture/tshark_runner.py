@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import getpass
 import json
 import logging
+import os
 import queue
 import shutil
 import subprocess
@@ -39,6 +41,18 @@ _TSHARK_FIELDS: tuple[str, ...] = (
     "arp.dst.proto_ipv4",
     "dns.qry.name",
     "dns.qry.type",
+    "wlan.fc.type_subtype",
+    "wlan.fc.type",
+    "wlan.fc.subtype",
+    "wlan.sa",
+    "wlan.da",
+    "wlan.bssid",
+    "wlan.fixed.reason_code",
+    "http.request.method",
+    "http.request.uri",
+    "http.user_agent",
+    "http.response.code",
+    "http.authbasic",
     "tcp.flags.str",
     "_ws.col.Protocol",
     "_ws.col.Info",
@@ -49,6 +63,38 @@ _SENTINEL = object()
 
 def tshark_available() -> bool:
     return shutil.which("tshark") is not None
+
+
+def capture_permission_problem() -> str | None:
+    """Return an actionable message when live capture is not permitted."""
+
+    if not tshark_available() or os.geteuid() == 0:
+        return None
+    dumpcap = shutil.which("dumpcap")
+    if dumpcap is None:
+        dumpcap = next(
+            (
+                str(candidate)
+                for candidate in (
+                    Path("/usr/bin/dumpcap"),
+                    Path("/usr/sbin/dumpcap"),
+                    Path("/usr/local/bin/dumpcap"),
+                )
+                if candidate.exists()
+            ),
+            None,
+        )
+    if dumpcap is None:
+        return None
+    if os.access(dumpcap, os.X_OK):
+        return None
+    user = getpass.getuser()
+    return (
+        f"{dumpcap} is not executable by {user}, so tshark cannot capture packets. "
+        "Run `sudo ./scripts/install_tshark.sh` (adds a capture ACL for your user), "
+        "or add yourself to the wireshark group and log out/in, "
+        "or use the Docker deployment with NET_RAW and NET_ADMIN."
+    )
 
 
 def _field_args() -> list[str]:
@@ -299,6 +345,9 @@ def create_runner(config: CaptureConfig) -> BaseRunner:
     """Create the best available live capture backend."""
 
     if tshark_available():
+        problem = capture_permission_problem()
+        if problem is not None:
+            raise CaptureError(problem)
         return TsharkRunner(config.interface, config.bpf_filter)
     logger.warning("tshark not found; falling back to Scapy capture")
     return ScapyRunner(config.interface, config.bpf_filter)

@@ -8,9 +8,11 @@ from pathlib import Path
 from netsentinel.capture.packet_parser import Packet, parse_packet_dict
 from netsentinel.config.models import Severity
 from netsentinel.detectors.arp_spoof import ArpSpoofDetector
+from netsentinel.detectors.beaconing import BeaconingDetector
 from netsentinel.detectors.dns_tunnel import DnsTunnelDetector
 from netsentinel.detectors.port_scan import PortScanDetector
 from netsentinel.detectors.traffic_spike import TrafficSpikeDetector
+from netsentinel.detectors.wifi_deauth import WifiDeauthDetector
 
 FIXTURE = Path(__file__).parent / "fixtures" / "sample_packets.json"
 
@@ -21,10 +23,16 @@ DNS_PARAMS = {
     "dns_tunnel_min_label_length": 20,
 }
 ARP_PARAMS = {"arp_spoof_window_seconds": 10.0}
+WIFI_PARAMS = {"wifi_deauth_min_frames": 5, "wifi_deauth_window_seconds": 10.0}
 TRAFFIC_PARAMS = {
     "traffic_spike_bytes_per_sec": 10_000_000,
     "traffic_spike_multiplier": 2.0,
     "traffic_spike_min_bytes": 100_000,
+}
+BEACONING_PARAMS = {
+    "beaconing_min_beacons": 6,
+    "beaconing_max_interval_seconds": 120.0,
+    "beaconing_max_jitter": 0.35,
 }
 
 
@@ -60,9 +68,19 @@ def arp_detector(**params: object) -> ArpSpoofDetector:
     return ArpSpoofDetector(rule_name="arp-test", severity=Severity.HIGH, params=merged)
 
 
+def wifi_detector(**params: object) -> WifiDeauthDetector:
+    merged = {**WIFI_PARAMS, **params}
+    return WifiDeauthDetector(rule_name="wifi-test", severity=Severity.HIGH, params=merged)
+
+
 def traffic_detector(**params: object) -> TrafficSpikeDetector:
     merged = {**TRAFFIC_PARAMS, **params}
     return TrafficSpikeDetector(rule_name="traffic-test", severity=Severity.MEDIUM, params=merged)
+
+
+def beaconing_detector(**params: object) -> BeaconingDetector:
+    merged = {**BEACONING_PARAMS, **params}
+    return BeaconingDetector(rule_name="beaconing-test", severity=Severity.MEDIUM, params=merged)
 
 
 # -- port scan -------------------------------------------------------------
@@ -160,6 +178,21 @@ def test_arp_spoof_detects_cross_window_flip() -> None:
     assert events[0].raw_features["detection"] == "mac_flip"
 
 
+def test_arp_probes_from_zero_ip_are_ignored() -> None:
+    packets = [
+        make_packet(
+            timestamp=i * 0.1,
+            src_ip="0.0.0.0",
+            dst_ip="192.168.100.135",
+            src_mac=f"aa:bb:cc:00:00:{i:02x}",
+            protocol="ARP",
+            length=42,
+        )
+        for i in range(1, 6)
+    ]
+    assert arp_detector().analyze(packets) == []
+
+
 def test_arp_spoof_single_mac_is_benign() -> None:
     packets = [
         make_packet(
@@ -172,6 +205,50 @@ def test_arp_spoof_single_mac_is_benign() -> None:
         for i in range(5)
     ]
     assert arp_detector().analyze(packets) == []
+
+
+# -- Wi-Fi deauth ----------------------------------------------------------
+def test_wifi_deauth_flood_fires() -> None:
+    packets = [
+        make_packet(
+            timestamp=i * 0.5,
+            src_ip=None,
+            dst_ip=None,
+            protocol="802.11",
+            length=42,
+            wlan_subtype=12,
+            wlan_src="aa:bb:cc:dd:ee:01",
+            wlan_dst="aa:bb:cc:dd:ee:02",
+            wlan_bssid="aa:bb:cc:dd:ee:ff",
+            wlan_reason=7,
+        )
+        for i in range(6)
+    ]
+
+    events = wifi_detector().analyze(packets)
+
+    assert len(events) == 1
+    assert events[0].detector == "wifi_deauth"
+    assert events[0].raw_features["frame_count"] == 6
+    assert events[0].raw_features["source_mac"] == "aa:bb:cc:dd:ee:01"
+
+
+def test_wifi_beacons_are_not_deauth() -> None:
+    packets = [
+        make_packet(
+            timestamp=i * 0.5,
+            src_ip=None,
+            dst_ip=None,
+            protocol="802.11",
+            length=42,
+            wlan_subtype=8,
+            wlan_src="aa:bb:cc:dd:ee:01",
+            wlan_bssid="aa:bb:cc:dd:ee:ff",
+        )
+        for i in range(10)
+    ]
+
+    assert wifi_detector().analyze(packets) == []
 
 
 # -- traffic spike ---------------------------------------------------------
@@ -211,3 +288,69 @@ def test_every_detector_fires_on_the_bundled_fixture() -> None:
     detectors = [port_detector(), dns_detector(), arp_detector(), traffic_detector()]
     fired = {detector.name for detector in detectors if detector.analyze(packets)}
     assert fired == {"port_scan", "dns_tunnel", "arp_spoof", "traffic_spike"}
+
+
+# -- beaconing -------------------------------------------------------------
+def test_beaconing_fires_on_regular_external_contacts() -> None:
+    detector = beaconing_detector()
+    events = []
+    for i in range(6):
+        packet = make_packet(
+            timestamp=100.0 + i * 30.0,
+            src_ip="192.168.1.50",
+            dst_ip="8.8.8.8",
+            dst_port=443,
+            protocol="TLS",
+        )
+        events.extend(detector.analyze([packet]))
+
+    assert len(events) == 1
+    event = events[0]
+    assert event.detector == "beaconing"
+    assert event.src_ip == "192.168.1.50"
+    assert event.dst_ip == "8.8.8.8"
+    assert event.raw_features["beacons"] == 6
+    assert event.raw_features["interval_seconds"] == 30.0
+    assert event.raw_features["dst_port"] == 443
+    assert event.severity_hint is Severity.MEDIUM
+
+
+def test_beaconing_ignores_private_destinations() -> None:
+    detector = beaconing_detector()
+    for i in range(6):
+        packet = make_packet(
+            timestamp=100.0 + i * 30.0,
+            src_ip="192.168.1.50",
+            dst_ip="192.168.1.1",
+            dst_port=80,
+        )
+        assert detector.analyze([packet]) == []
+
+    assert detector._beacons == {}
+
+
+def test_beaconing_irregular_intervals_do_not_fire() -> None:
+    detector = beaconing_detector()
+    timestamps = [100.0, 105.0, 200.0, 205.0, 400.0, 405.0]
+    for ts in timestamps:
+        packet = make_packet(
+            timestamp=ts,
+            src_ip="192.168.1.50",
+            dst_ip="8.8.8.8",
+            dst_port=443,
+        )
+        assert detector.analyze([packet]) == []
+
+
+def test_beaconing_below_min_count_does_not_fire() -> None:
+    detector = beaconing_detector()
+    for i in range(5):
+        packet = make_packet(
+            timestamp=100.0 + i * 30.0,
+            src_ip="192.168.1.50",
+            dst_ip="8.8.8.8",
+            dst_port=443,
+        )
+        assert detector.analyze([packet]) == []
+    # State is retained but below the threshold.
+    assert len(detector._beacons) == 1

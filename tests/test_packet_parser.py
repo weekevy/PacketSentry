@@ -129,3 +129,31 @@ def test_parse_flat_fixture_packet() -> None:
     assert packet.dst_port == 443
     assert packet.length == 60
     assert packet.protocol == "TCP"
+
+
+def test_parse_ek_wifi_deauth_packet() -> None:
+    packet = parse_ek_packet(
+        {
+            "layers": {
+                "frame_time_epoch": ["1700000003.25"],
+                "frame_len": ["42"],
+                "wlan_fc_type_subtype": ["12"],
+                "wlan_fc_type": ["0"],
+                "wlan_fc_subtype": ["12"],
+                "wlan_sa": ["AA:BB:CC:DD:EE:01"],
+                "wlan_da": ["AA:BB:CC:DD:EE:02"],
+                "wlan_bssid": ["AA:BB:CC:DD:EE:FF"],
+                "wlan_fixed_reason_code": ["7"],
+                "_ws_col_Protocol": ["802.11"],
+                "_ws_col_Info": ["Deauthentication, SN=1, FN=0, Flags=........"],
+            }
+        }
+    )
+
+    assert packet is not None
+    assert packet.wlan_type == 0
+    assert packet.wlan_subtype == 12
+    assert packet.wlan_src == "AA:BB:CC:DD:EE:01"
+    assert packet.wlan_bssid == "AA:BB:CC:DD:EE:FF"
+    assert packet.wlan_reason == 7
+    assert packet.protocol == "802.11"

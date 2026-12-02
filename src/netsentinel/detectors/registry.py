@@ -8,15 +8,21 @@ from ..config.models import AppConfig, DetectionRule
 from ..errors import ConfigError
 from .arp_spoof import ArpSpoofDetector
 from .base import Detector
+from .beaconing import BeaconingDetector
 from .dns_tunnel import DnsTunnelDetector
 from .port_scan import PortScanDetector
+from .router_admin import RouterAdminDetector
 from .traffic_spike import TrafficSpikeDetector
+from .wifi_deauth import WifiDeauthDetector
 
 DETECTOR_CLASSES: dict[str, type[Detector]] = {
     "port_scan": PortScanDetector,
     "dns_tunnel": DnsTunnelDetector,
     "arp_spoof": ArpSpoofDetector,
     "traffic_spike": TrafficSpikeDetector,
+    "wifi_deauth": WifiDeauthDetector,
+    "router_admin": RouterAdminDetector,
+    "beaconing": BeaconingDetector,
 }
 
 
@@ -51,6 +57,8 @@ class DetectorRegistry:
                 continue
             detector_class = DETECTOR_CLASSES[rule.detector]
             params = {**thresholds, **rule.params}
+            if detector_class is RouterAdminDetector:
+                params.setdefault("capture_interface", config.capture.interface)
             detectors.append(
                 detector_class(
                     rule_name=rule.name,

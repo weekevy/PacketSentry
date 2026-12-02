@@ -41,5 +41,39 @@
     },
     "severity": "medium",
     "enabled": true
+  },
+  {
+    "name": "wifi-deauth-flood",
+    "detector": "wifi_deauth",
+    "params": {
+      "wifi_deauth_min_frames": 5,
+      "wifi_deauth_window_seconds": 10
+    },
+    "severity": "high",
+    "enabled": true
+  },
+  {
+    "name": "router-admin-access",
+    "detector": "router_admin",
+    "params": {
+      "router_admin_ip": "",
+      "router_admin_ports": "22,23,80,443,8000,8008,8080,8443,8888,5000,10443",
+      "router_admin_min_attempts": 1
+    },
+    "severity": "critical",
+    "enabled": true
+  },
+  {
+    "name": "periodic-beaconing",
+    "detector": "beaconing",
+    "params": {
+      "beaconing_min_beacons": 6,
+      "beaconing_max_interval_seconds": 120,
+      "beaconing_max_jitter": 0.35,
+      "beaconing_max_tracked_flows": 2000,
+      "beaconing_max_samples": 200
+    },
+    "severity": "medium",
+    "enabled": true
   }
 ]

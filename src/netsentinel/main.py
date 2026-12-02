@@ -20,7 +20,7 @@ from .config.loader import (
 from .config.models import AppConfig, max_severity, severity_at_least
 from .detectors.base import Detector, Event
 from .detectors.registry import DetectorRegistry
-from .errors import ConfigError, NetSentinelError
+from .errors import CaptureError, ConfigError, NetSentinelError
 from .llm import LLMClient, build_llm_client
 from .llm.base import LLMAnalysis, heuristic_analysis
 from .storage.db import Database
@@ -99,7 +99,13 @@ class Monitor:
         buffer_size = int(self.config.capture.buffer_size)
 
         while not self._stop_requested:
-            packet = runner.read(timeout=0.5)
+            try:
+                packet = runner.read(timeout=0.5)
+            except CaptureError:
+                if self._stop_requested:
+                    logger.debug("Capture ended during shutdown")
+                    break
+                raise
             now = time.monotonic()
 
             if packet is not None:
@@ -239,6 +245,13 @@ def run_monitor(
         run_setup_wizard(config_path=config_path, env_path=env_path)
 
     config, rules = load_all(config_path, env_path)
+    if "wifi_deauth" in config.detection.enabled:
+        bpf = config.capture.bpf_filter.lower()
+        if bpf and "wlan" not in bpf and "802.11" not in bpf:
+            logger.warning(
+                "wifi_deauth is enabled but the BPF filter excludes 802.11; "
+                "use a monitor-mode interface with an empty or WLAN filter"
+            )
     if interface:
         config.capture.interface = interface
     if no_llm:

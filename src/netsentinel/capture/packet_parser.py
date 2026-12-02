@@ -50,6 +50,17 @@ class Packet:
     dns_query_type: str | None = None
     tcp_flags: str | None = None
     info: str | None = None
+    wlan_type: int | None = None
+    wlan_subtype: int | None = None
+    wlan_src: str | None = None
+    wlan_dst: str | None = None
+    wlan_bssid: str | None = None
+    wlan_reason: int | None = None
+    http_method: str | None = None
+    http_uri: str | None = None
+    http_user_agent: str | None = None
+    http_status: int | None = None
+    http_auth: str | None = None
 
     @property
     def is_arp(self) -> bool:
@@ -87,10 +98,14 @@ def _first(layers: dict[str, Any], *keys: str) -> Any:
 def _to_int(value: Any) -> int | None:
     if value is None:
         return None
+    text = str(value).strip()
     try:
-        return int(str(value).strip())
+        return int(text, 0)
     except (TypeError, ValueError):
-        return None
+        try:
+            return int(text, 10)
+        except (TypeError, ValueError):
+            return None
 
 
 def _to_epoch(value: Any) -> float:
@@ -148,8 +163,8 @@ def parse_ek_packet(obj: dict[str, Any]) -> Packet | None:
         src_mac = _first(layers, "arp.src.hw_mac") or _first(layers, "eth.src")
         dst_mac = _first(layers, "arp.dst.hw_mac") or _first(layers, "eth.dst")
     else:
-        src_mac = _first(layers, "eth.src")
-        dst_mac = _first(layers, "eth.dst")
+        src_mac = _first(layers, "wlan.sa", "eth.src")
+        dst_mac = _first(layers, "wlan.da", "eth.dst")
 
     src_ip = _first(layers, "ip.src", "ipv6.src", "arp.src.proto_ipv4")
     dst_ip = _first(layers, "ip.dst", "ipv6.dst", "arp.dst.proto_ipv4")
@@ -165,8 +180,26 @@ def parse_ek_packet(obj: dict[str, Any]) -> Packet | None:
 
     tcp_flags = _first(layers, "tcp.flags.str", "tcp.flags")
     info = _first(layers, "_ws.col.Info")
+    wlan_type = _to_int(_first(layers, "wlan.fc.type"))
+    wlan_subtype = _to_int(_first(layers, "wlan.fc.subtype"))
+    wlan_src = _first(layers, "wlan.sa")
+    wlan_dst = _first(layers, "wlan.da")
+    wlan_bssid = _first(layers, "wlan.bssid")
+    wlan_reason = _to_int(_first(layers, "wlan.fixed.reason_code"))
+    http_method = _first(layers, "http.request.method")
+    http_uri = _first(layers, "http.request.uri")
+    http_user_agent = _first(layers, "http.user_agent")
+    http_status = _to_int(_first(layers, "http.response.code"))
+    http_auth = _first(layers, "http.authbasic")
+    wlan_type_subtype = _to_int(_first(layers, "wlan.fc.type_subtype"))
+    if wlan_subtype is None and wlan_type_subtype is not None:
+        wlan_subtype = wlan_type_subtype & 0x0F
+    if wlan_type is None and wlan_type_subtype is not None:
+        wlan_type = (wlan_type_subtype >> 2) & 0x03
 
     protocol_raw = _first(layers, "_ws.col.Protocol")
+    if protocol_raw is None and wlan_type_subtype is not None:
+        protocol_raw = "802.11"
     if protocol_raw is None and src_port is not None:
         protocol_raw = "TCP" if _first(layers, "tcp.srcport") is not None else "UDP"
     is_arp = arp_src is not None or str(protocol_raw or "").upper().startswith("ARP")
@@ -195,6 +228,17 @@ def parse_ek_packet(obj: dict[str, Any]) -> Packet | None:
         dns_query_type=dns_query_type,
         tcp_flags=str(tcp_flags) if tcp_flags is not None else None,
         info=str(info) if info is not None else None,
+        wlan_type=wlan_type,
+        wlan_subtype=wlan_subtype,
+        wlan_src=str(wlan_src) if wlan_src is not None else None,
+        wlan_dst=str(wlan_dst) if wlan_dst is not None else None,
+        wlan_bssid=str(wlan_bssid) if wlan_bssid is not None else None,
+        wlan_reason=wlan_reason,
+        http_method=str(http_method) if http_method is not None else None,
+        http_uri=str(http_uri) if http_uri is not None else None,
+        http_user_agent=str(http_user_agent) if http_user_agent is not None else None,
+        http_status=http_status,
+        http_auth=str(http_auth) if http_auth is not None else None,
     )
 
 

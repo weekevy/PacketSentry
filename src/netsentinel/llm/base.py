@@ -15,7 +15,16 @@ from ..detectors.base import Event
 
 logger = logging.getLogger(__name__)
 
-CATEGORIES = {"port_scan", "dns_tunnel", "arp_spoof", "traffic_spike", "other"}
+CATEGORIES = {
+    "port_scan",
+    "dns_tunnel",
+    "arp_spoof",
+    "traffic_spike",
+    "wifi_deauth",
+    "router_admin",
+    "beaconing",
+    "other",
+}
 
 
 class LLMAnalysis(BaseModel):
@@ -148,6 +157,26 @@ def heuristic_analysis(event: Event) -> LLMAnalysis:
             f"to {dst}."
         )
         action = "Verify the transfer with the host owner and investigate for data exfiltration."
+    elif event.detector == "wifi_deauth":
+        summary = (
+            f"{src} sent {features.get('frame_count', 'multiple')} deauthentication/"
+            f"disassociation frames toward BSSID {dst}."
+        )
+        action = "Locate the transmitting device, enable management-frame protection, and inspect nearby clients."
+    elif event.detector == "router_admin":
+        summary = (
+            f"{src} made {features.get('attempts', 'multiple')} access/login attempts "
+            f"to router {features.get('router_ip', dst)} on ports "
+            f"{features.get('ports', 'unknown')}."
+        )
+        action = "Confirm this was an authorized administrator; otherwise investigate the source immediately."
+    elif event.detector == "beaconing":
+        summary = (
+            f"{src} contacted {dst}:{features.get('dst_port', '?')} "
+            f"{features.get('beacons', 'multiple')} times every "
+            f"{features.get('interval_seconds', '?')} seconds with low jitter."
+        )
+        action = "Investigate for command-and-control or periodic data exfiltration."
     else:
         summary = f"Detector {event.detector} produced an event involving {src} and {dst}."
         action = "Review the raw event and correlate it with other telemetry."

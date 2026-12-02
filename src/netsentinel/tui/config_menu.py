@@ -153,6 +153,7 @@ def _edit_capture(config: AppConfig) -> AppConfig:
     if interfaces:
         choices = [
             f"{info.name}  ({', '.join(info.addresses) if info.addresses else 'no address'})"
+            + (f"  [USB: {info.usb_name}]" if info.is_usb else "")
             for info in interfaces
         ]
         default = next(

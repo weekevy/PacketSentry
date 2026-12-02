@@ -15,7 +15,7 @@ from .base import (
 )
 from .ollama_client import OllamaClient
 from .openai_client import OpenAIClient
-from .prompts import SYSTEM_PROMPT, build_user_prompt
+from .prompts import PACKET_REVIEW_DETECTOR, SYSTEM_PROMPT, build_user_prompt
 from .providers import PROVIDERS, ProviderInfo, provider_info, provider_labels
 
 
@@ -62,6 +62,7 @@ def build_llm_client(config: AppConfig) -> LLMClient | None:
 
 
 __all__ = [
+    "PACKET_REVIEW_DETECTOR",
     "PROVIDERS",
     "SYSTEM_PROMPT",
     "AnthropicClient",

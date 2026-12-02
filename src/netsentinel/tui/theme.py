@@ -23,7 +23,7 @@ class ThemeSpec:
 THEME_SPECS: tuple[ThemeSpec, ...] = (
     ThemeSpec(
         name=UITheme.DEFAULT.value,
-        description="cyan accents, classic terminal colors",
+        description="cyan accents; pure black OLED in the control center",
         styles={
             "accent": "cyan",
             "title": "bold cyan",

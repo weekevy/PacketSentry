@@ -11,7 +11,15 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-KNOWN_DETECTORS: tuple[str, ...] = ("port_scan", "dns_tunnel", "arp_spoof", "traffic_spike")
+KNOWN_DETECTORS: tuple[str, ...] = (
+    "port_scan",
+    "dns_tunnel",
+    "arp_spoof",
+    "traffic_spike",
+    "wifi_deauth",
+    "router_admin",
+    "beaconing",
+)
 KNOWN_CHANNELS: tuple[str, ...] = ("telegram", "discord", "desktop")
 
 
@@ -100,6 +108,16 @@ class DetectionThresholds(BaseModel):
     traffic_spike_multiplier: float = Field(default=2.0, ge=1)
     traffic_spike_min_bytes: int = Field(default=100_000, ge=1)
     traffic_spike_baseline_windows: int = Field(default=5, ge=1, le=100)
+    wifi_deauth_min_frames: int = Field(default=5, ge=1)
+    wifi_deauth_window_seconds: float = Field(default=10.0, gt=0)
+    router_admin_ip: str = ""
+    router_admin_ports: str = "22,23,80,443,8000,8008,8080,8443,8888,5000,10443"
+    router_admin_min_attempts: int = Field(default=1, ge=1)
+    beaconing_min_beacons: int = Field(default=6, ge=3)
+    beaconing_max_interval_seconds: float = Field(default=120.0, gt=0)
+    beaconing_max_jitter: float = Field(default=0.35, ge=0)
+    beaconing_max_tracked_flows: int = Field(default=2000, ge=1)
+    beaconing_max_samples: int = Field(default=200, ge=6)
 
 
 class DetectionConfig(BaseModel):

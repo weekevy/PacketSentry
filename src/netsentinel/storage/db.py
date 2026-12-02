@@ -6,6 +6,8 @@ import contextlib
 import json
 import sqlite3
 import threading
+import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -36,9 +38,37 @@ CREATE TABLE IF NOT EXISTS alerts (
     FOREIGN KEY (event_id) REFERENCES events (id)
 );
 
+CREATE TABLE IF NOT EXISTS review_feedback (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    flows TEXT NOT NULL,
+    provider TEXT,
+    model TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_alerts_created_at ON alerts (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_alerts_severity ON alerts (final_severity);
 CREATE INDEX IF NOT EXISTS idx_events_detector ON events (detector);
+CREATE TABLE IF NOT EXISTS review_findings (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    final_severity TEXT NOT NULL,
+    detector TEXT NOT NULL,
+    src_ip TEXT,
+    dst_ip TEXT,
+    summary TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    evidence TEXT NOT NULL,
+    flows TEXT NOT NULL,
+    provider TEXT,
+    model TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_review_feedback_created_at ON review_feedback (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_review_findings_created_at ON review_findings (created_at DESC);
 """
 
 
@@ -107,6 +137,136 @@ class Database:
                 (json.dumps(channels, ensure_ascii=False), alert_id),
             )
 
+    def insert_review_feedback(
+        self,
+        *,
+        verdict: str,
+        severity: str,
+        summary: str,
+        flows: list[dict[str, Any]],
+        provider: str = "",
+        model: str = "",
+    ) -> str:
+        """Record an operator true-positive/false-positive label."""
+
+        feedback_id = uuid.uuid4().hex
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO review_feedback
+                    (id, created_at, verdict, severity, summary, flows, provider, model)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    feedback_id,
+                    datetime.now(UTC).isoformat(),
+                    verdict,
+                    severity,
+                    summary,
+                    json.dumps(flows, ensure_ascii=False),
+                    provider,
+                    model,
+                ),
+            )
+        return feedback_id
+
+    def insert_review_finding(
+        self,
+        *,
+        severity: str,
+        summary: str,
+        confidence: float,
+        evidence: list[str],
+        flows: list[dict[str, Any]],
+        src_ip: str | None = None,
+        dst_ip: str | None = None,
+        provider: str = "",
+        model: str = "",
+    ) -> str:
+        """Persist a suspicious LLM review so the Threats view can show it."""
+
+        finding_id = uuid.uuid4().hex
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO review_findings
+                    (id, created_at, final_severity, detector, src_ip, dst_ip,
+                     summary, confidence, evidence, flows, provider, model)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    finding_id,
+                    datetime.now(UTC).isoformat(),
+                    severity,
+                    "llm_review",
+                    src_ip,
+                    dst_ip,
+                    summary,
+                    confidence,
+                    json.dumps(evidence, ensure_ascii=False),
+                    json.dumps(flows, ensure_ascii=False),
+                    provider,
+                    model,
+                ),
+            )
+        return finding_id
+
+    def count_review_findings(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS count FROM review_findings"
+            ).fetchone()
+        return int(row["count"]) if row else 0
+
+    def recent_findings(self, limit: int = 30) -> list[dict[str, Any]]:
+        """Return detector alerts and LLM review findings in one timeline."""
+
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT a.created_at, a.final_severity, e.detector,
+                       e.src_ip, e.dst_ip, a.summary, 'alert' AS kind
+                FROM alerts a
+                JOIN events e ON e.id = a.event_id
+                UNION ALL
+                SELECT r.created_at, r.final_severity, r.detector,
+                       r.src_ip, r.dst_ip, r.summary, 'review' AS kind
+                FROM review_findings r
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (max(1, min(limit, 500)),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def feedback_counts(self) -> dict[str, int]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT verdict, COUNT(*) AS count FROM review_feedback GROUP BY verdict"
+            ).fetchall()
+        return {str(row["verdict"]): int(row["count"]) for row in rows}
+
+    def recent_events(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, timestamp, detector, src_ip, dst_ip, severity_hint, raw_features
+                FROM events
+                ORDER BY timestamp DESC
+                LIMIT ?
+                """,
+                (max(1, min(limit, 500)),),
+            ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["raw_features"] = json.loads(item["raw_features"])
+            except (TypeError, json.JSONDecodeError):
+                item["raw_features"] = {}
+            result.append(item)
+        return result
+
     def recent_alerts(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
@@ -146,6 +306,20 @@ class Database:
         with self._lock:
             row = self._conn.execute("SELECT COUNT(*) AS count FROM alerts").fetchone()
         return int(row["count"]) if row else 0
+
+    def clear_alerts(self) -> int:
+        """Delete every alert; returns the number of rows removed."""
+
+        with self._lock, self._conn:
+            cursor = self._conn.execute("DELETE FROM alerts")
+            return cursor.rowcount
+
+    def clear_review_findings(self) -> int:
+        """Delete every LLM review finding; returns the number of rows removed."""
+
+        with self._lock, self._conn:
+            cursor = self._conn.execute("DELETE FROM review_findings")
+            return cursor.rowcount
 
     def close(self) -> None:
         with self._lock, contextlib.suppress(sqlite3.Error):

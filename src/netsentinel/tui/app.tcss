@@ -1,77 +1,219 @@
 Screen {
     layout: vertical;
+    background: #000000;
+    color: #e8e8e8;
+    padding: 1 1 1 1;
+}
+
+#top-bar {
+    height: 1;
+    background: #000000;
+    padding: 0 1;
+}
+
+#top-left {
+    width: 1fr;
+    height: 1;
+    color: #c8c8c8;
+    content-align: left middle;
+}
+
+#top-right {
+    width: auto;
+    height: 1;
+    color: #c8c8c8;
+    content-align: right middle;
 }
 
 #tabs {
     height: 1fr;
+    background: #000000;
 }
 
 #config-tabs {
     height: 1fr;
 }
 
-#status-card {
-    height: auto;
-    margin: 1 1 0 1;
-    padding: 1 2;
-    border: round $accent;
-    background: $panel;
+TabbedContent {
+    background: #000000;
 }
 
-.button-row {
-    height: auto;
-    margin: 1;
+TabPane {
+    background: #000000;
 }
 
-.button-row Button {
-    margin-right: 1;
+Tabs {
+    height: 2;
+    margin-bottom: 1;
+    background: #000000;
+    color: #777777;
+    border: none;
+}
+
+Tab {
+    height: 2;
+    padding: 0 2;
+    content-align: center middle;
+    background: #000000;
+    color: #777777;
+}
+
+Tab.-active {
+    color: #00e5ff;
+    text-style: bold;
+}
+
+DataTable > .datatable--header {
+    background: $surface;
+    color: $accent;
+    text-style: bold;
+}
+
+DataTable:ansi > .datatable--header {
+    background: $surface;
+    color: $foreground;
 }
 
 DataTable {
     height: 1fr;
-    margin: 0 1 1 1;
+    margin: 0 1;
+    background: #000000;
+    scrollbar-size-horizontal: 0;
+    scrollbar-size-vertical: 1;
+    scrollbar-color: #222222;
+    scrollbar-background: #000000;
+}
+
+#traffic-report {
+    height: auto;
+    padding: 0 1;
+    background: #000000;
 }
 
 #log-view {
     height: 1fr;
-    margin: 0 1 1 1;
-    border: round $panel;
-    background: $surface;
+    margin: 0 1;
+    border: none;
+    background: #000000;
+}
+
+#preview-status, #review-status {
+    width: 1fr;
+    height: 1;
+    margin: 0 1;
+    color: #666666;
+    content-align: left middle;
+}
+
+#review-table {
+    height: auto;
+    max-height: 10;
+}
+
+#provider-check {
+    height: auto;
+    max-height: 10;
+    margin: 0 0 1 1;
+    color: #c8c8c8;
+}
+
+#review-detail {
+    height: auto;
+    max-height: 12;
+    margin: 0 1;
+    padding: 0 1;
+    color: #c8c8c8;
 }
 
 .config-form {
-    padding: 1 2;
+    padding: 0 2 1 2;
+    background: #000000;
+    scrollbar-color: #222222;
+    scrollbar-background: #000000;
+    scrollbar-size-vertical: 1;
 }
 
 .config-form Label {
-    margin-top: 1;
-    color: $text-muted;
+    margin: 1 0 0 1;
+    height: 1;
+    color: #888888;
 }
 
 .config-form Input {
     width: 100%;
+    height: 3;
+    min-height: 3;
+    border: round #1f1f1f;
+    padding: 0 1;
+    background: #080808;
+    color: #d0d0d0;
 }
 
 .config-form Select {
     width: 100%;
+    background: #080808;
+    color: #d0d0d0;
+    border: none;
+}
+
+.config-form Select > SelectCurrent {
+    height: 3;
+    border: round #1f1f1f;
+    background: #080808;
+    padding: 0 2;
+}
+
+.config-form Select:focus > SelectCurrent {
+    border: round #00e5ff;
+    background: #101010;
+}
+
+.config-form Select > SelectOverlay {
+    background: #080808;
+    border: round #1f1f1f;
+    color: #d0d0d0;
+}
+
+.config-form Switch {
+    height: 1;
+    min-height: 1;
+    border: none;
+    background: #080808;
+    padding: 0 1;
+}
+
+.config-form Switch .switch--slider {
+    color: #333333;
+    background: #151515;
+}
+
+.config-form Switch.-on .switch--slider {
+    color: #00e5ff;
+}
+
+.config-form Input:focus {
+    border: round #00e5ff;
+    background: #101010;
 }
 
 .config-form SelectionList {
+    width: 100%;
     height: auto;
-    max-height: 10;
-    border: round $panel;
+    max-height: 8;
+    border: round #1f1f1f;
+    background: #000000;
     padding: 0 1;
 }
 
 .section-title {
     text-style: bold;
-    color: $accent;
-    margin-top: 1;
+    color: #00e5ff;
+    margin: 1 0 0 0;
 }
 
 .hint {
-    color: $text-muted;
-    margin-bottom: 1;
+    color: #666666;
+    margin: 0 0 1 1;
 }
 
 .inline-field {
@@ -85,15 +227,56 @@ DataTable {
     content-align: left middle;
 }
 
-#config-actions {
-    height: auto;
-    padding: 1 2;
-    border-top: solid $panel;
+
+Button {
+    height: 1;
+    min-height: 1;
+    min-width: 0;
+    width: auto;
+    border: none;
+    padding: 0 1;
+    background: #050505;
+    color: #b8b8b8;
 }
 
-#status-bar {
+Button:hover {
+    border: none;
+    background: #0a171a;
+    color: #00e5ff;
+}
+
+Button:focus {
+    border: none;
+    background: #0d1b1f;
+    color: #00e5ff;
+}
+
+Button:disabled {
+    border: none;
+    background: #050505;
+    color: #4b5b60;
+}
+
+#bottom-bar {
     height: 1;
-    background: $panel;
-    color: $text-muted;
+    background: #000000;
+    padding: 0 1;
+}
+
+#key-hints {
+    width: 1fr;
+    color: #555555;
+    content-align: left middle;
+}
+
+#bottom-actions {
+    width: auto;
+    height: 1;
+    align: right middle;
+}
+
+#bottom-actions Button {
+    margin-left: 0;
+    min-width: 0;
     padding: 0 1;
 }

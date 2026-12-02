@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import socket
 import tempfile
 from pathlib import Path
@@ -16,7 +17,15 @@ from rich.table import Table
 from . import __version__
 from .alerts import build_channels, build_test_alert
 from .alerts.desktop import DesktopChannel
-from .capture.tshark_runner import tshark_available
+from .capture.network import (
+    default_gateway,
+    find_iw,
+    gateway_for_interface,
+    interface_driver,
+    interface_wireless_info,
+    set_monitor_mode,
+)
+from .capture.tshark_runner import capture_permission_problem, tshark_available
 from .config.loader import (
     default_config_path,
     load_all,
@@ -27,12 +36,13 @@ from .config.loader import (
 from .config.models import AppConfig, Severity, UITheme, severity_rank
 from .detectors.registry import DetectorRegistry
 from .errors import ConfigError, NetSentinelError
-from .llm import build_llm_client
+from .llm import PROVIDERS, build_llm_client
+from .llm.diagnostics import ProviderCheck, check_all_providers
 from .main import run_monitor
 from .replay import replay_file
 from .tui.config_menu import run_config_menu, set_theme, show_configuration
 from .tui.dashboard import run_dashboard
-from .tui.setup_wizard import run_setup_wizard
+from .tui.setup_wizard import list_interfaces, run_setup_wizard
 from .tui.theme import apply_theme, resolve_theme, theme_names
 
 app = typer.Typer(
@@ -41,9 +51,11 @@ app = typer.Typer(
     help="NetSentinel-AI — LLM-assisted network security monitoring.",
 )
 console = Console(theme=resolve_theme(UITheme.DEFAULT))
+logger = logging.getLogger(__name__)
 
 
 def _fail(exc: Exception) -> NoReturn:
+    logger.error("%s", exc)
     console.print(f"[error]Error:[/error] {exc}")
     raise typer.Exit(1)
 
@@ -130,11 +142,32 @@ def validate(
             add("detectors", True, ", ".join(detector.name for detector in detectors))
         except NetSentinelError as exc:
             add("detectors", False, str(exc))
+
+        if "router_admin" in cfg.detection.enabled:
+            configured_router = cfg.detection.thresholds.router_admin_ip.strip()
+            router = (
+                configured_router
+                or gateway_for_interface(cfg.capture.interface)
+                or default_gateway()
+            )
+            add(
+                "router",
+                bool(router),
+                f"router admin target: {router}"
+                if router
+                else "no default gateway detected; set router_admin_ip manually",
+            )
     except NetSentinelError as exc:
         add("config", False, str(exc))
 
     if cfg is not None:
         add("tshark", tshark_available(), "tshark is installed" if tshark_available() else "tshark not found; Scapy fallback will be used")
+        permission_problem = capture_permission_problem()
+        add(
+            "capture",
+            permission_problem is None,
+            permission_problem or "live capture is permitted",
+        )
         scapy_ok = importlib.util.find_spec("scapy") is not None
         add("scapy", scapy_ok, "Scapy fallback available" if scapy_ok else "Scapy is not installed")
 
@@ -145,6 +178,19 @@ def validate(
         iface = cfg.capture.interface
         iface_ok = iface in interfaces or iface in {"any", "*"}
         add("interface", iface_ok, f"{iface} is {'available' if iface_ok else 'not present on this host'}")
+
+        wifi = interface_wireless_info(iface)
+        if wifi["wireless"] and not wifi["monitor_mode"]:
+            add(
+                "wireless",
+                False,
+                f"{iface} is a managed-mode Wi-Fi adapter; only your own traffic "
+                "and broadcasts (ARP/DHCP) are visible. Use monitor mode or a "
+                "wired/mirrored interface for full network visibility.",
+            )
+        elif wifi["wireless"]:
+            add("wireless", True, f"{iface} is in monitor mode")
+
 
         missing = cfg.missing_required_settings()
         add("secrets", not missing, "all required secrets present" if not missing else "missing: " + ", ".join(missing))
@@ -397,6 +443,168 @@ def config_command(
         raise typer.Exit(130) from None
     except NetSentinelError as exc:
         _fail(exc)
+
+
+@app.command("providers")
+def providers(
+    check: bool = typer.Option(False, "--check", help="Test every provider's key and endpoint."),
+    strict: bool = typer.Option(False, "--strict", help="Exit nonzero if any configured provider fails."),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+    config: Path | None = typer.Option(None, "--config", "-c", help="Path to config.yaml."),
+    env_file: Path | None = typer.Option(None, "--env-file", help="Path to .env."),
+) -> None:
+    """List every LLM provider, and optionally test all connections."""
+
+    try:
+        cfg = load_config(config, env_file)
+        apply_theme(console, cfg.ui.theme.value)
+    except NetSentinelError as exc:
+        _fail(exc)
+
+    results: dict[str, ProviderCheck] = {}
+    if check:
+        results = {item.provider.value: item for item in check_all_providers(cfg)}
+
+    rows: list[dict[str, object]] = []
+    for info in PROVIDERS:
+        probe = cfg.secrets.model_copy(update={"llm_provider": info.provider})
+        api_key, base_url, model = probe.provider_settings()
+        configured = bool(base_url.strip() and model.strip())
+        if info.requires_key:
+            configured = configured and bool(api_key.strip())
+        result = results.get(info.provider.value)
+        rows.append(
+            {
+                "provider": info.provider.value,
+                "label": info.label,
+                "active": info.provider is cfg.secrets.llm_provider,
+                "configured": configured,
+                "key": "not required"
+                if not info.requires_key
+                else ("set" if api_key.strip() else "missing"),
+                "base_url": base_url,
+                "model": model,
+                "ok": result.ok if result else None,
+                "status": result.status if result else "not checked",
+                "detail": result.detail if result else "",
+                "latency_ms": result.latency_ms if result else None,
+            }
+        )
+
+    if as_json:
+        typer.echo(json.dumps(rows, indent=2))
+    else:
+        table = Table(title="LLM providers")
+        table.add_column("Provider")
+        table.add_column("Active")
+        table.add_column("Configured")
+        table.add_column("Key")
+        table.add_column("Status")
+        table.add_column("Detail", overflow="fold")
+        for row in rows:
+            if row["ok"] is True:
+                status_text = "[success]OK[/success]"
+            elif row["ok"] is False and not row["configured"]:
+                status_text = "[warning]MISSING[/warning]"
+            elif row["ok"] is False:
+                status_text = "[error]FAIL[/error]"
+            else:
+                status_text = "[muted]not checked[/muted]"
+            table.add_row(
+                str(row["label"]),
+                "yes" if row["active"] else "",
+                "yes" if row["configured"] else "no",
+                str(row["key"]),
+                status_text,
+                str(row["detail"]) or str(row["status"]),
+            )
+        console.print(table)
+
+    if check:
+        active = results.get(cfg.secrets.llm_provider.value)
+        failed_active = active is not None and not active.ok
+        failed_any = any(result.configured and not result.ok for result in results.values())
+        if failed_active or (strict and failed_any):
+            raise typer.Exit(1)
+
+
+@app.command("interfaces")
+def interfaces(
+    all_interfaces: bool = typer.Option(
+        False,
+        "--all",
+        help="Include loopback, Docker, veth, and other virtual interfaces.",
+    ),
+) -> None:
+    """List physical and USB-backed network interfaces."""
+
+    infos = list_interfaces(include_virtual=all_interfaces)
+    if not infos:
+        console.print("[warning]No network interfaces detected.[/warning]")
+        return
+
+    table = Table(title="Network interfaces")
+    table.add_column("Interface")
+    table.add_column("Addresses", overflow="fold")
+    table.add_column("USB")
+    table.add_column("Adapter", overflow="fold")
+    table.add_column("Default")
+    for info in infos:
+        table.add_row(
+            info.name,
+            ", ".join(info.addresses) or "-",
+            "yes" if info.is_usb else "",
+            info.usb_name or "-",
+            "yes" if info.is_default else "",
+        )
+    console.print(table)
+
+
+@app.command("monitor-mode")
+def monitor_mode(
+    interface: str = typer.Argument(..., help="Wireless interface to toggle."),
+    off: bool = typer.Option(False, "--off", help="Revert to managed mode."),
+    status: bool = typer.Option(False, "--status", help="Only report the current mode."),
+) -> None:
+    """Enter or exit monitor mode on a wireless interface.
+
+    Monitor mode is required to see other devices' traffic on Wi-Fi. For
+    RTL8188EUS adapters (e.g. TP-Link TL-WN722N) the tool first rebinds the
+    device from the ``rtl8xxxu`` driver to the ``8188eu`` driver, which
+    supports monitor mode. Needs root; run with ``sudo``.
+    """
+
+    info = interface_wireless_info(interface)
+    if status:
+        if not info["wireless"]:
+            console.print(f"[warning]{interface} is not a wireless interface.[/warning]")
+            raise typer.Exit(1)
+        mode = "monitor" if info["monitor_mode"] else "managed"
+        driver = interface_driver(interface)
+        console.print(
+            f"{interface}: [bold]{mode}[/bold] mode"
+            + (f" (driver: {driver})" if driver else "")
+        )
+        return
+
+    if not info["wireless"]:
+        console.print(f"[error]{interface} is not a wireless interface.[/error]")
+        raise typer.Exit(1)
+    if find_iw() is None:
+        console.print("[error]iw is not installed (sudo apt install iw).[/error]")
+        raise typer.Exit(1)
+
+    ok, message = set_monitor_mode(interface, enable=not off)
+    if ok:
+        console.print(f"[green]{message}[/green]")
+    else:
+        console.print(f"[error]{message}[/error]")
+        console.print(
+            f"[warning]Run with sudo: sudo netsentinel monitor-mode {interface}"
+            + (" --off" if off else "")
+            + "[/warning]"
+        )
+        raise typer.Exit(1)
 
 
 @app.command("version")

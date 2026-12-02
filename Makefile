@@ -4,7 +4,7 @@ BIN := $(VENV)/bin
 VENV_STAMP := $(VENV)/.installed
 
 .DEFAULT_GOAL := help
-.PHONY: help venv install dev test cov lint format typecheck setup config run run-headless replay validate \
+.PHONY: help venv install dev test cov lint format typecheck setup config run run-headless replay validate interfaces providers fix-capture \
         docker-build docker-up docker-setup docker-config docker-tui clean
 
 help: ## Show this help.
@@ -55,6 +55,15 @@ replay: venv ## Replay the bundled fixture with the mock LLM.
 
 validate: venv ## Validate config without network calls.
 	$(BIN)/netsentinel validate --offline
+
+interfaces: venv ## List interfaces and detected USB adapters.
+	$(BIN)/netsentinel interfaces
+
+providers: venv ## Test every configured LLM provider connection.
+	$(BIN)/netsentinel providers --check
+
+fix-capture: ## Grant dumpcap capture permissions (asks for sudo).
+	sudo ./scripts/install_tshark.sh
 
 docker-build: ## Build the container image.
 	docker compose build

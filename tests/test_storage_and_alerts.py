@@ -54,6 +54,99 @@ def test_database_round_trip(tmp_path: Path) -> None:
         assert rows[0]["detector"] == "port_scan"
         assert rows[0]["dispatched_to"] == ["telegram"]
         assert db.severity_counts()["high"] == 1
+
+        events = db.recent_events(5)
+        assert events[0]["detector"] == "port_scan"
+        assert events[0]["raw_features"] == {"unique_ports": 25}
+
+        feedback_id = db.insert_review_feedback(
+            verdict="false_positive",
+            severity="high",
+            summary="Operator marked this as a false positive.",
+            flows=[{"src_ip": "10.0.0.66", "score": 60}],
+            provider="deepseek",
+            model="deepseek-chat",
+        )
+        assert len(feedback_id) == 32
+        assert db.feedback_counts()["false_positive"] == 1
+    finally:
+        db.close()
+
+
+def test_review_findings_merge_into_dashboard(tmp_path: Path) -> None:
+    db = Database(tmp_path / "netsentinel.db")
+    try:
+        event = make_event()
+        analysis = LLMAnalysis(
+            severity=Severity.HIGH,
+            category="port_scan",
+            summary="Port scan detected.",
+            evidence=["25 ports"],
+            confidence=0.9,
+        )
+        alert = build_test_alert(Severity.HIGH)
+        alert.event = event
+        alert.analysis = analysis
+        alert.final_severity = Severity.HIGH
+        db.insert_event(event)
+        db.insert_alert(alert)
+
+        finding_id = db.insert_review_finding(
+            severity="medium",
+            summary="ARP activity looks suspicious.",
+            confidence=0.55,
+            evidence=["multiple ARP announcements"],
+            flows=[{"src_ip": "192.168.1.50", "score": 32}],
+            src_ip="192.168.1.50",
+            dst_ip="192.168.1.1",
+            provider="deepseek",
+            model="deepseek-chat",
+        )
+        assert len(finding_id) == 32
+        assert db.count_review_findings() == 1
+
+        rows = db.recent_findings(10)
+        assert len(rows) == 2
+        by_kind = {row["kind"]: row for row in rows}
+        assert by_kind["alert"]["detector"] == "port_scan"
+        assert by_kind["review"]["detector"] == "llm_review"
+        assert by_kind["review"]["final_severity"] == "medium"
+        assert by_kind["review"]["summary"] == "ARP activity looks suspicious."
+    finally:
+        db.close()
+
+
+def test_clear_threats(tmp_path: Path) -> None:
+    db = Database(tmp_path / "netsentinel.db")
+    try:
+        event = make_event()
+        analysis = LLMAnalysis(
+            severity=Severity.HIGH,
+            category="port_scan",
+            summary="Port scan detected.",
+            confidence=0.9,
+        )
+        alert = build_test_alert(Severity.HIGH)
+        alert.event = event
+        alert.analysis = analysis
+        alert.final_severity = Severity.HIGH
+        db.insert_event(event)
+        db.insert_alert(alert)
+        db.insert_review_finding(
+            severity="medium",
+            summary="Suspicious ARP.",
+            confidence=0.6,
+            evidence=["arp"],
+            flows=[{"src_ip": "192.168.1.50", "score": 40}],
+        )
+        assert db.count_alerts() == 1
+        assert db.count_review_findings() == 1
+
+        assert db.clear_alerts() == 1
+        assert db.clear_review_findings() == 1
+        assert db.count_alerts() == 0
+        assert db.count_review_findings() == 0
+        assert db.recent_findings(10) == []
     finally:
         db.close()
 
