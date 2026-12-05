@@ -4,17 +4,19 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from netsentinel.alerts.base import Alert, AlertChannel
-from netsentinel.capture.tshark_runner import load_capture_source
-from netsentinel.config.loader import load_all
-from netsentinel.config.models import Severity, severity_rank
-from netsentinel.detectors.base import Event
-from netsentinel.detectors.registry import DetectorRegistry
-from netsentinel.errors import LLMError
-from netsentinel.llm.base import LLMAnalysis, LLMClient, MockLLMClient
-from netsentinel.main import Monitor
-from netsentinel.storage.db import Database
-from netsentinel.storage.events import EventStore, read_events
+import pytest
+
+from netaresenal.alerts.base import Alert, AlertChannel
+from netaresenal.capture.tshark_runner import load_capture_source
+from netaresenal.config.loader import load_all
+from netaresenal.config.models import Severity, severity_rank
+from netaresenal.detectors.base import Event
+from netaresenal.detectors.registry import DetectorRegistry
+from netaresenal.errors import ConfigError, LLMError
+from netaresenal.llm.base import LLMAnalysis, LLMClient, MockLLMClient
+from netaresenal.main import Monitor, run_monitor
+from netaresenal.storage.db import Database
+from netaresenal.storage.events import EventStore, read_events
 
 REPO = Path(__file__).resolve().parents[1]
 FIXTURE = REPO / "tests" / "fixtures" / "sample_packets.json"
@@ -67,7 +69,7 @@ def build_monitor(
     config, rules = load_all(CONFIG, tmp_path / "missing.env")
     config.alerts.min_severity = Severity.LOW
     detectors = DetectorRegistry.build(config, rules)
-    db = Database(tmp_path / "netsentinel.db")
+    db = Database(tmp_path / "netaresenal.db")
     events = EventStore(tmp_path / "events.jsonl")
     monitor = Monitor(
         config=config,
@@ -144,3 +146,17 @@ def test_monitor_falls_back_when_the_llm_fails(tmp_path: Path) -> None:
     assert analysis.category == "port_scan"
     assert analysis.confidence == 0.35
     assert "25" in analysis.summary
+
+
+def test_run_monitor_requires_setup_on_first_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import netaresenal.main as main_module
+
+    monkeypatch.setattr(main_module, "is_first_run", lambda env_path=None: True)
+
+    with pytest.raises(ConfigError, match="netaresenal setup"):
+        run_monitor(
+            config_path=str(tmp_path / "config.yaml"),
+            env_path=str(tmp_path / ".env"),
+        )

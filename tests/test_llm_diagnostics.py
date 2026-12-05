@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import pytest
 
-from netsentinel.config.models import AppConfig, LLMProvider, Secrets
-from netsentinel.llm import diagnostics
-from netsentinel.llm.base import LLMClient
-from netsentinel.llm.diagnostics import check_all_providers, check_provider
+from netaresenal.config.models import AppConfig, LLMProvider, Secrets
+from netaresenal.llm import diagnostics
+from netaresenal.llm.base import LLMClient
+from netaresenal.llm.diagnostics import check_all_providers, check_provider
 
 
 class FakeClient(LLMClient):

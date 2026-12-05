@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import pytest
 
-from netsentinel.capture import tshark_runner
-from netsentinel.capture.tshark_runner import capture_permission_problem, create_runner
-from netsentinel.config.models import CaptureConfig
-from netsentinel.errors import CaptureError
+from netaresenal.capture import tshark_runner
+from netaresenal.capture.tshark_runner import capture_permission_problem, create_runner
+from netaresenal.config.models import CaptureConfig
+from netaresenal.errors import CaptureError
 
 
 def test_reports_non_executable_dumpcap(monkeypatch: pytest.MonkeyPatch) -> None:

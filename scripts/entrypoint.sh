@@ -1,64 +1,38 @@
 #!/usr/bin/env bash
-# NetSentinel-AI container entrypoint.
+# netaresenal container entrypoint.
+#
+# The container runs the headless analyzer and offline jobs only. The
+# interactive shell and guided setup are host-only: they need a real TTY and
+# (for monitor mode) the host kernel + wireless adapter.
 set -euo pipefail
 
 cd /app
 
-ENV_FILE="${NETSENTINEL_ENV_FILE:-/app/.env}"
-
-# Real environment variables are authoritative; fall back to .env values.
-provider="${LLM_PROVIDER:-}"
-openai_key="${OPENAI_API_KEY:-}"
-if [[ -f "$ENV_FILE" ]]; then
-  if [[ -z "$provider" ]]; then
-    provider="$(grep -E '^[[:space:]]*LLM_PROVIDER[[:space:]]*=' "$ENV_FILE" | tail -n1 | cut -d= -f2- | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]' || true)"
-  else
-    provider="$(printf '%s' "$provider" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
-  fi
-  if [[ -z "$openai_key" ]]; then
-    openai_key="$(grep -E '^[[:space:]]*OPENAI_API_KEY[[:space:]]*=' "$ENV_FILE" | tail -n1 | cut -d= -f2- | tr -d '[:space:]' || true)"
-  fi
+if [[ "$#" -eq 0 ]]; then
+  set -- run
 fi
 
-# Tolerate quoted values such as LLM_PROVIDER="ollama".
-provider="$(printf '%s' "$provider" | tr -d "\"'")"
-openai_key="$(printf '%s' "$openai_key" | tr -d "\"'")"
+case "${1:-}" in
+  setup|shell|tui)
+    cat >&2 <<'EOF'
+netaresenal: the interactive shell and guided setup run on the host, not
+inside the container.
 
-needs_setup=0
-if [[ "$provider" != "ollama" && "$provider" != "openai" ]]; then
-  needs_setup=1
-elif [[ "$provider" == "openai" && -z "$openai_key" ]]; then
-  needs_setup=1
-fi
+On the host checkout run:
+  make setup          # configure .env + config/config.yaml, then open the shell
+  make run            # open the interactive shell
 
-# Default CMD is `python -m netsentinel.main`; drop into the wizard when the
-# environment has not been configured yet.
-if [[ "$needs_setup" -eq 1 && ( "$#" -eq 0 || ( "$1" == "python" && "${2:-}" == "-m" && "${3:-}" == "netsentinel.main" ) ) ]]; then
-  echo "No usable LLM configuration found. Starting the NetSentinel-AI setup wizard..."
-  netsentinel setup
-  # The container runs as root for packet capture; return generated files to
-  # the owner of the bind-mounted checkout so the host user can edit them.
-  if [[ "$(id -u)" -eq 0 && -d /app ]]; then
-    app_owner="$(stat -c '%u:%g' /app 2>/dev/null || true)"
-    if [[ -n "$app_owner" ]]; then
-      chown "$app_owner" "$ENV_FILE" 2>/dev/null || true
-      [[ -f /app/config/config.yaml ]] && chown "$app_owner" /app/config/config.yaml 2>/dev/null || true
-      [[ -d /app/data ]] && chown -R "$app_owner" /app/data 2>/dev/null || true
-    fi
-  fi
-  # The wizard wrote .env; the Python entrypoint loads it directly, so the
-  # monitor can start in the same container without a recreate.
-  exec python -m netsentinel.main
-fi
+Then start the analyzer:
+  docker compose up -d
+  docker compose logs -f netaresenal
 
-# Allow `docker compose run --rm netsentinel setup` (and friends).
-if [[ "$#" -gt 0 ]]; then
-  case "$1" in
-    setup|config|tui|run|validate|test-alert|replay|dashboard|interfaces|providers|version)
-      exec netsentinel "$@"
-      ;;
-  esac
-  exec "$@"
-fi
+Monitor mode is also host-only:
+  sudo netaresenal monitor-mode <wifi-interface>
+EOF
+    exit 64
+    ;;
+esac
 
-exec python -m netsentinel.main
+# The Python entrypoint refuses to start interactive setup without a TTY, so a
+# missing .env fails fast with the same host-only guidance.
+exec netaresenal "$@"

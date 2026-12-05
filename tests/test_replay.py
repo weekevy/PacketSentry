@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from netsentinel.capture.packet_parser import Packet
-from netsentinel.replay import group_windows, replay_file
+from netaresenal.capture.packet_parser import Packet
+from netaresenal.replay import group_windows, replay_file
 
 REPO = Path(__file__).resolve().parents[1]
 FIXTURE = REPO / "tests" / "fixtures" / "sample_packets.json"

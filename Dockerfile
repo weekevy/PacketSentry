@@ -3,10 +3,13 @@ FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    PIP_DEFAULT_TIMEOUT=120 \
+    PIP_RETRIES=5 \
     DEBIAN_FRONTEND=noninteractive \
-    NETSENTINEL_HOME=/app
+    NETARESENAL_HOME=/app
 
-# tshark is the primary capture engine; tcpdump/libpcap support BPF filters.
+# Headless capture engine. iw/aircrack-ng and the wireless driver tools stay on
+# the host: monitor mode needs the host kernel and the physical adapter.
 # Preseed wireshark-common so the image build never blocks on a debconf prompt.
 RUN echo "wireshark-common wireshark-common/install-setuid boolean false" \
         | debconf-set-selections \
@@ -28,8 +31,8 @@ RUN python -m pip install --upgrade pip \
 
 COPY config ./config
 COPY scripts ./scripts
-RUN chmod +x scripts/entrypoint.sh scripts/install_tshark.sh \
+RUN chmod +x scripts/entrypoint.sh scripts/install_host_tools.sh \
     && mkdir -p /app/data
 
 ENTRYPOINT ["/app/scripts/entrypoint.sh"]
-CMD ["python", "-m", "netsentinel.main"]
+CMD ["run"]

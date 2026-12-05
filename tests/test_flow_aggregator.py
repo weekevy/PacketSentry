@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from netsentinel.analysis.flows import FlowAggregator, score_flows
+from netaresenal.analysis.flows import FlowAggregator, score_flows
 
 
 def packet(

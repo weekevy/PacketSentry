@@ -5,14 +5,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from netsentinel.capture.packet_parser import Packet, parse_packet_dict
-from netsentinel.config.models import Severity
-from netsentinel.detectors.arp_spoof import ArpSpoofDetector
-from netsentinel.detectors.beaconing import BeaconingDetector
-from netsentinel.detectors.dns_tunnel import DnsTunnelDetector
-from netsentinel.detectors.port_scan import PortScanDetector
-from netsentinel.detectors.traffic_spike import TrafficSpikeDetector
-from netsentinel.detectors.wifi_deauth import WifiDeauthDetector
+from netaresenal.capture.packet_parser import Packet, parse_packet_dict
+from netaresenal.config.models import Severity
+from netaresenal.detectors.arp_spoof import ArpSpoofDetector
+from netaresenal.detectors.beaconing import BeaconingDetector
+from netaresenal.detectors.dns_tunnel import DnsTunnelDetector
+from netaresenal.detectors.port_scan import PortScanDetector
+from netaresenal.detectors.traffic_spike import TrafficSpikeDetector
+from netaresenal.detectors.wifi_deauth import WifiDeauthDetector
 
 FIXTURE = Path(__file__).parent / "fixtures" / "sample_packets.json"
 

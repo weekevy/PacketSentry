@@ -1,0 +1,1532 @@
+"""bettercap-style interactive terminal shell for netaresenal.
+
+A single prompt replaces the old full-screen Textual TUI and the questionary
+menus. Monitoring runs as a child process (``netaresenal run``); the shell
+streams its output, reads events back from SQLite, and exposes a namespaced
+command surface (``set``/``get``/``show``/``modules``/``wifi``/``events``/...).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import random
+import shlex
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from prompt_toolkit import PromptSession
+from prompt_toolkit.formatted_text import FormattedText
+from prompt_toolkit.history import FileHistory, InMemoryHistory
+from prompt_toolkit.patch_stdout import patch_stdout
+from rich.console import Console
+from rich.table import Table
+from rich.text import Text
+
+from .. import __version__
+from ..alerts import build_channels, build_test_alert
+from ..analysis.traffic import analyze_traffic
+from ..capture import wifi_toolkit
+from ..capture.interfaces import list_interfaces
+from ..capture.network import (
+    interface_driver,
+    interface_wireless_info,
+    set_channel,
+    set_monitor_mode,
+    switch_driver,
+)
+from ..capture.packet_parser import parse_ek_packet
+from ..capture.tshark_runner import build_tshark_command, capture_permission_problem
+from ..config.display import show_configuration
+from ..config.loader import redacted_config_dict, resolve_storage_path
+from ..config.models import (
+    KNOWN_CHANNELS,
+    KNOWN_DETECTORS,
+    AppConfig,
+    Severity,
+    severity_rank,
+)
+from ..errors import NetaresenalError
+from ..llm.diagnostics import check_all_providers
+from ..llm.providers import PROVIDERS, provider_info
+from ..replay import replay_file
+from ..storage.db import Database
+from ..ui.theme import apply_theme
+from .commands import (
+    DIRECTORY_TABLE,
+    SECTIONS,
+    Directory,
+    completion_tree,
+    directory_completion_tree,
+    render_directory_help,
+    resolve_command,
+    resolve_directory,
+)
+from .completer import ShellCompleter
+from .context import ShellContext
+
+_SEVERITY_STYLE = {
+    "LOW": "cyan",
+    "MEDIUM": "yellow",
+    "HIGH": "bold red",
+    "CRITICAL": "bold white on red",
+}
+
+_ROOT_PROMPT = "netaresenal"
+_PROMPT_STYLE = "bold ansired"
+
+# A small rotating banner: one is picked at random on launch and whenever the
+# screen is cleared, so repeated sessions do not look identical.
+_BANNERS = (
+    ("watch the wire.", "cyan"),
+    ("signal, not noise.", "bright_cyan"),
+    ("see it before it spreads.", "green"),
+    ("your network, in focus.", "magenta"),
+    ("detect · explain · alert.", "bright_green"),
+    ("quiet until it matters.", "yellow"),
+    ("every packet tells a story.", "bright_blue"),
+)
+
+
+def _make_console() -> Console:
+    """Build a console that never leaks escape codes into non-terminal output."""
+
+    no_color = bool(os.environ.get("NO_COLOR")) or os.environ.get("TERM") == "dumb"
+    return Console(highlight=False, no_color=no_color)
+
+
+def _history() -> Any:
+    try:
+        return FileHistory(str(Path.home() / ".netaresenal_history"))
+    except Exception:  # pragma: no cover - fallback for odd environments
+        return InMemoryHistory()
+
+
+class Shell:
+    """Interactive command loop and all command handlers."""
+
+    def __init__(self, config_path: Path, env_path: Path) -> None:
+        self.ctx = ShellContext(config_path, env_path)
+        self.console = _make_console()
+        apply_theme(self.console, self.ctx.config.ui.theme.value)
+        self._running = True
+        self._lock = threading.Lock()
+        self._path: list[Directory] = []
+
+        # Background workers.
+        self._process: subprocess.Popen[str] | None = None
+        self._pump_thread: threading.Thread | None = None
+        self._sniff_process: subprocess.Popen[str] | None = None
+        self._ticker_stop = threading.Event()
+        self._ticker_thread: threading.Thread | None = None
+        self._last_seen = ""
+        self._seen_findings: set[tuple[str, str, str, str, str]] = set()
+
+        # Wi-Fi toolkit state: last scan, selected target, and last handshake.
+        self._wifi_aps: list[dict[str, object]] = []
+        self._wifi_target: dict[str, object] | None = None
+        self._wifi_handshake: Path | None = None
+        self._wifi_handshake_bssid: str | None = None
+        self._wifi_nm_state = "unknown"
+        self._wifi_monitor_active = False
+
+    # -- output helpers ----------------------------------------------------
+    def _write(self, text: str = "") -> None:
+        """Write one line, thread-safe and patch_stdout-aware."""
+
+        with self._lock:
+            self.console.file = sys.stdout
+            sys.stdout.write(text + "\n")
+            sys.stdout.flush()
+
+    def _print(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("highlight", False)
+        with self._lock:
+            self.console.file = sys.stdout
+            self.console.print(*args, **kwargs)
+
+    def _error(self, message: str) -> None:
+        self._print(Text.assemble(("error: ", "bold red"), (str(message), "")))
+
+    def _ok(self, message: str) -> None:
+        self._print(Text(str(message), style="green"))
+
+    @staticmethod
+    def _cell(value: Any) -> Text:
+        """Render dynamic content as literal text (no markup parsing)."""
+
+        return Text(str(value))
+
+    # -- lifecycle ---------------------------------------------------------
+    def run(self, *, initial_command: str | None = None) -> None:
+        self._banner()
+        self._show_location()
+        if self.ctx.missing_config:
+            self._print(
+                "[yellow]No configuration found; defaults loaded.[/yellow] "
+                "Run [bold]setup[/bold] or use [bold]set[/bold] to configure."
+            )
+        if initial_command:
+            self._dispatch(initial_command)
+            if not self._running:
+                self._shutdown()
+                return
+        session: PromptSession[str] = PromptSession(
+            completer=ShellCompleter(self._completion_tree),
+            history=_history(),
+            enable_open_in_editor=False,
+        )
+        # Only the prompt itself runs under patch_stdout. Command output is
+        # written directly to the terminal: routing rich/ANSI output through
+        # the patch proxy mangles escape sequences into literal "?[" codes.
+        while self._running:
+            try:
+                with patch_stdout():
+                    line = session.prompt(self._prompt_formatted())
+            except KeyboardInterrupt:
+                self._write()
+                self._interrupt_hint()
+                continue
+            except EOFError:
+                self._write()
+                break
+            line = line.strip()
+            if line:
+                try:
+                    self._dispatch(line)
+                except KeyboardInterrupt:
+                    self._write()
+                    self._interrupt_hint()
+        self._shutdown()
+
+    def _interrupt_hint(self) -> None:
+        """Explain how to leave instead of letting Ctrl+C drop the session."""
+
+        directory = self._current_directory()
+        text = Text()
+        text.append("^C ", style="bold yellow")
+        if directory is not None:
+            text.append(f"you are in the {directory.name} module. ", style="yellow")
+            text.append("Type ", style="dim")
+            text.append("exit", style="bold")
+            text.append(" to return to the main menu, or ", style="dim")
+            text.append("quit", style="bold")
+            text.append(" to close the shell.", style="dim")
+        else:
+            text.append("Type ", style="yellow")
+            text.append("quit", style="bold")
+            text.append(" to close the shell (Ctrl+D also works).", style="yellow")
+        self._print(text)
+
+    # -- location (main menu vs module directory) --------------------------
+    def _current_directory(self) -> Directory | None:
+        return self._path[-1] if self._path else None
+
+    def _prompt(self) -> str:
+        if self._path:
+            return f"{_ROOT_PROMPT}/{'/'.join(d.name for d in self._path)} > "
+        return f"{_ROOT_PROMPT} > "
+
+    def _prompt_formatted(self) -> FormattedText:
+        """Metasploit-style prompt with the current directory in red."""
+
+        plain = self._prompt()
+        path = plain[: -len(" > ")]
+        return FormattedText([(_PROMPT_STYLE, path), ("", " > ")])
+
+    def _completion_tree(self) -> dict:
+        directory = self._current_directory()
+        if directory is not None:
+            return directory_completion_tree(directory)
+        return completion_tree()
+
+    def _show_location(self) -> None:
+        directory = self._current_directory()
+        if directory is None:
+            self._print(self._root_menu())
+        else:
+            self._print(self._directory_listing(directory))
+
+    def _root_menu(self) -> Text:
+        """Main menu with directory-colored module names and a safety warning."""
+
+        accent = "bold"
+        text = Text()
+        text.append("netaresenal interactive shell\n\n", style="bold")
+        text.append("Modules (type a name to enter):\n", style="bold")
+        width = max(len(directory.name) for directory in DIRECTORY_TABLE)
+        for directory in DIRECTORY_TABLE:
+            text.append(f"  {directory.name:<{width + 2}}", style=accent)
+            text.append(f" {directory.description}\n")
+
+        text.append("\nGlobal commands:\n", style="bold")
+        text.append(f"  {'help':<{width + 2}}", style=accent)
+        text.append(" Show this help, or help for one command.\n")
+        text.append(f"  {'version':<{width + 2}}", style=accent)
+        text.append(" Print the installed version.\n")
+        text.append(f"  {'status':<{width + 2}}", style=accent)
+        text.append(" Show run state, provider, interface, and counters.\n")
+        text.append(f"  {'clear':<{width + 2}}", style=accent)
+        text.append(" Clear the terminal and scrollback.\n")
+        text.append(f"  {'quit':<{width + 2}}", style=accent)
+        text.append(" Exit the shell (alias: exit).\n")
+        text.append("\nType `help <command>` for usage.\n", style="dim")
+        text.append("Inside a module, type `exit` to return to this menu.\n", style="dim")
+        text.append(
+            "Warning: only monitor networks you own or are authorized to test.",
+            style="yellow",
+        )
+        return text
+
+    def _directory_listing(self, directory: Directory) -> Text:
+        """Colored command list for the module currently being visited."""
+
+        accent = "bold"
+        text = Text()
+        text.append(f"{directory.name} — {directory.description}\n\n", style=accent)
+        width = max(len(entry.name) for entry in directory.commands)
+        for entry in directory.commands:
+            text.append(f"  {entry.name:<{width + 2}}", style=accent)
+            text.append(f" {entry.help}")
+            if entry.usage:
+                text.append(f"   usage: {entry.usage}", style="dim")
+            text.append("\n")
+        if directory.warning:
+            text.append(f"\n! {directory.warning}\n", style="yellow")
+        text.append(
+            "\nType `exit` to return to the main menu, or `help <command>` for usage.\n",
+            style="dim",
+        )
+        return text
+
+    def _enter_directory(self, directory: Directory) -> None:
+        self._path.append(directory)
+        self._show_location()
+        if directory.name == "wifi":
+            self._wifi_enter_hint()
+
+    def _wifi_enter_hint(self) -> None:
+        """Tell the operator what is missing before they run a Wi-Fi command."""
+
+        missing = wifi_toolkit.missing_dependencies()
+        if missing:
+            self._print(
+                Text("missing Wi-Fi tools: " + ", ".join(missing), style="yellow")
+            )
+            self._print(Text(wifi_toolkit.install_hint(missing), style="dim"))
+            return
+        interface = self.ctx.config.capture.interface
+        info = interface_wireless_info(interface)
+        if not info["wireless"]:
+            self._print(
+                Text(
+                    f"{interface} is not a wireless interface; "
+                    "set capture.interface first",
+                    style="yellow",
+                )
+            )
+        elif not info["monitor_mode"]:
+            self._print(
+                Text(
+                    "adapter is in managed mode; run `setup` to enable monitor mode",
+                    style="yellow",
+                )
+            )
+
+    def _leave_directory(self) -> None:
+        if not self._path:
+            return
+        self._path.pop()
+        self._print()
+        self._show_location()
+
+    def _banner(self) -> None:
+        tagline, color = random.choice(_BANNERS)
+        text = Text()
+        text.append("netaresenal", style=f"bold {color}")
+        text.append(f" {__version__}", style="dim")
+        text.append(f"  ·  {tagline}\n", style=color)
+        text.append("Type ", style="dim")
+        text.append("help", style="bold")
+        text.append(" for commands, ", style="dim")
+        text.append("quit", style="bold")
+        text.append(" to exit.", style="dim")
+        self._print(text)
+
+    def _shutdown(self) -> None:
+        self._running = False
+        self._ticker_stop.set()
+        self._stop_monitor()
+        if self._sniff_process is not None:
+            self._sniff_process.terminate()
+        if self._wifi_monitor_active:
+            with contextlib.suppress(Exception):
+                wifi_toolkit.restore(
+                    self.ctx.config.capture.interface, self._wifi_nm_state
+                )
+            self._wifi_monitor_active = False
+
+    # -- dispatch ----------------------------------------------------------
+    def _dispatch(self, line: str) -> None:
+        try:
+            parts = shlex.split(line)
+        except ValueError as exc:
+            self._error(f"could not parse command: {exc}")
+            return
+        if not parts:
+            return
+        name = parts[0].lower().rstrip("/")
+        if not name:
+            return
+
+        directory = self._current_directory()
+        if directory is not None:
+            self._dispatch_in_directory(directory, name, parts[1:])
+            return
+
+        target = resolve_directory(name)
+        if target is not None:
+            if len(parts) == 1:
+                self._enter_directory(target)
+                return
+            # Allow one-shot use from the main menu: `wifi scan`, `config show`.
+            self._dispatch_in_directory(target, parts[1].lower(), parts[2:])
+            return
+
+        self._dispatch_global(name, parts[1:])
+
+    def _dispatch_global(self, name: str, args: list[str]) -> None:
+        spec = resolve_command(name)
+        if spec is None:
+            self._error(f"unknown command {name!r}; type `help`")
+            return
+        handler = getattr(self, f"command_{spec.name}", None)
+        if handler is None:  # pragma: no cover - every command has a handler
+            self._error(f"command {spec.name} is not implemented")
+            return
+        try:
+            handler(args)
+        except NetaresenalError as exc:
+            self._error(str(exc))
+        except Exception as exc:
+            self._error(f"{spec.name}: {exc}")
+
+    def _dispatch_in_directory(
+        self, directory: Directory, name: str, args: list[str]
+    ) -> None:
+        if name in {"exit", "back"}:
+            if self._current_directory() is directory:
+                self._leave_directory()
+            return
+        if name in {"quit", "q"}:
+            self._running = False
+            return
+        if name == "help":
+            if args:
+                self._print(Text(render_directory_help(directory, args[0])))
+            else:
+                self._print(self._directory_listing(directory))
+            return
+        if name == "clear":
+            self.command_clear([])
+            return
+        if name == "version":
+            self.command_version([])
+            return
+
+        entry = directory.command(name)
+        if entry is None:
+            self._error(
+                f"unknown command in {directory.name}: {name!r}; type `help` or `exit`"
+            )
+            return
+        handler = getattr(self, f"command_{entry.command}", None)
+        if handler is None:  # pragma: no cover - every command has a handler
+            self._error(f"command {entry.command} is not implemented")
+            return
+        try:
+            handler(list(entry.prefix) + args)
+        except NetaresenalError as exc:
+            self._error(str(exc))
+        except Exception as exc:
+            self._error(f"{entry.name}: {exc}")
+
+    # -- help / version / clear -------------------------------------------
+    def command_help(self, args: list[str]) -> None:
+        directory = self._current_directory()
+        if directory is not None:
+            if args:
+                self._print(Text(render_directory_help(directory, args[0])))
+            else:
+                self._print(self._directory_listing(directory))
+            return
+        if args:
+            from .commands import render_help
+
+            self._print(Text(render_help(args[0])))
+            return
+        self._print(self._root_menu())
+
+    def command_version(self, args: list[str]) -> None:
+        self._print(Text(f"netaresenal {__version__}"))
+
+    def command_clear(self, args: list[str]) -> None:
+        if sys.stdout.isatty():
+            # Clear the visible screen *and* the scrollback buffer, then home
+            # the cursor. Rich's Console.clear() leaves scrollback behind.
+            sys.stdout.write("\033[2J\033[3J\033[H")
+            sys.stdout.flush()
+        # Intentionally print nothing: `clear` leaves a blank screen with just
+        # the prompt, not a banner or the module help listing.
+
+    def command_quit(self, args: list[str]) -> None:
+        self._running = False
+
+    # -- configuration -----------------------------------------------------
+    def command_set(self, args: list[str]) -> None:
+        if len(args) < 2:
+            self._print("usage: set <key> <value>   (see `help set`)")
+            return
+        key, value = args[0], " ".join(args[1:])
+        ok, message = self.ctx.set(key, value)
+        if ok:
+            if key.strip().lower() == "ui.theme":
+                apply_theme(self.console, self.ctx.config.ui.theme.value)
+            self._ok(message)
+        else:
+            self._error(message)
+
+    def command_get(self, args: list[str]) -> None:
+        if not args:
+            self._print("usage: get <key>")
+            return
+        value = self.ctx.display(args[0])
+        if value is None:
+            self._error(f"unknown setting {args[0]!r}")
+            return
+        self._print(Text(f"{args[0]} = {value!r}"))
+
+    def command_show(self, args: list[str]) -> None:
+        section = args[0].lower() if args else "all"
+        if section not in SECTIONS:
+            self._error(
+                f"unknown section {section!r}; choose from: {', '.join(SECTIONS)}"
+            )
+            return
+        data = redacted_config_dict(self.ctx.config)
+        if section == "all":
+            show_configuration(self.ctx.config, as_json=False)
+        elif section == "secrets":
+            self._render_mapping({"secrets": data["secrets"]}, title="secrets")
+        else:
+            self._render_mapping({section: data[section]}, title=f"{section} configuration")
+
+    def _render_mapping(self, mapping: dict[str, Any], *, title: str) -> None:
+        table = Table(title=title, box=None, show_header=False, pad_edge=False)
+        table.add_column("key", style="bold cyan", no_wrap=True)
+        table.add_column("value")
+        for section, body in mapping.items():
+            if isinstance(body, dict):
+                for key, value in self._flatten(body):
+                    table.add_row(Text(f"{section}.{key}"), Text(str(value)))
+            else:
+                table.add_row(Text(section), Text(str(body)))
+        self._print(table)
+
+    @staticmethod
+    def _flatten(body: dict[str, Any], prefix: str = "") -> list[tuple[str, Any]]:
+        rows: list[tuple[str, Any]] = []
+        for key, value in body.items():
+            full = f"{prefix}.{key}" if prefix else key
+            if isinstance(value, dict):
+                rows.extend(Shell._flatten(value, full))
+            elif isinstance(value, (list, tuple)):
+                rows.append((full, ", ".join(str(v) for v in value) or "-"))
+            else:
+                rows.append((full, value))
+        return rows
+
+    def command_save(self, args: list[str]) -> None:
+        ok, message = self.ctx.save()
+        (self._ok if ok else self._error)(message)
+
+    def command_reload(self, args: list[str]) -> None:
+        ok, message = self.ctx.reload()
+        if ok:
+            apply_theme(self.console, self.ctx.config.ui.theme.value)
+        (self._ok if ok else self._error)(message)
+
+    # -- modules / channels ------------------------------------------------
+    def command_modules(self, args: list[str]) -> None:
+        if not args:
+            self._render_modules()
+            return
+        action, name = args[0], (args[1] if len(args) > 1 else "")
+        if action in {"on", "off"} and name:
+            ok, message = self.ctx.set_detector(name, action == "on")
+            (self._ok if ok else self._error)(message)
+            return
+        self._print("usage: modules [on|off] <name>   (bare `modules` lists them)")
+
+    def command_channels(self, args: list[str]) -> None:
+        if not args:
+            self._render_channels()
+            return
+        action, name = args[0], (args[1] if len(args) > 1 else "")
+        if action in {"on", "off"} and name:
+            ok, message = self.ctx.set_channel(name, action == "on")
+            (self._ok if ok else self._error)(message)
+            return
+        self._print("usage: channels [on|off] <name>   (bare `channels` lists them)")
+
+    def _render_modules(self) -> None:
+        table = Table(title="Detector modules", box=None, pad_edge=False)
+        table.add_column("Module")
+        table.add_column("State")
+        for name in KNOWN_DETECTORS:
+            enabled = name in self.ctx.config.detection.enabled
+            state = Text("on", style="green") if enabled else Text("off", style="dim")
+            table.add_row(Text(name), state)
+        self._print(table)
+
+    def _render_channels(self) -> None:
+        table = Table(title="Alert channels", box=None, pad_edge=False)
+        table.add_column("Channel")
+        table.add_column("State")
+        for name in KNOWN_CHANNELS:
+            enabled = name in self.ctx.config.alerts.enabled
+            state = Text("on", style="green") if enabled else Text("off", style="dim")
+            table.add_row(Text(name), state)
+        self._print(table)
+
+    # -- status ------------------------------------------------------------
+    def command_status(self, args: list[str]) -> None:
+        counts = self._counts()
+        cfg = self.ctx.config
+        state_style = {"running": "green", "stopped": "yellow", "error": "red"}.get(
+            self.ctx.state, "white"
+        )
+        provider = cfg.secrets.llm_provider.value
+        model = cfg.secrets.provider_settings()[2]
+
+        table = Table(title="Status", box=None, show_header=False, pad_edge=False)
+        table.add_column("key", style="bold cyan", no_wrap=True)
+        table.add_column("value")
+        table.add_row("state", Text(self.ctx.state.upper(), style=state_style))
+        table.add_row("interface", Text(cfg.capture.interface))
+        table.add_row("provider", Text(f"{provider} / {model}"))
+        table.add_row("detectors", Text(f"{len([d for d in KNOWN_DETECTORS if d in cfg.detection.enabled])}/{len(KNOWN_DETECTORS)} enabled"))
+        table.add_row("channels", Text(", ".join(cfg.alerts.enabled) or "none"))
+        table.add_row("events", Text(str(counts["events"])))
+        table.add_row("alerts", Text(str(counts["alerts"])))
+        self._print(table)
+
+        missing = self.ctx.missing_required()
+        if missing:
+            self._print(
+                Text("missing: ", style="yellow")
+                + Text(", ".join(dict.fromkeys(missing)))
+            )
+
+    def _counts(self) -> dict[str, int]:
+        db_path = resolve_storage_path(self.ctx.config.storage.db_path)
+        try:
+            db = Database(db_path)
+        except Exception:
+            return {"events": 0, "alerts": 0}
+        try:
+            return {"events": db.count_events(), "alerts": db.count_alerts()}
+        finally:
+            db.close()
+
+    # -- monitor lifecycle -------------------------------------------------
+    def command_run(self, args: list[str]) -> None:
+        self._start_monitor()
+
+    def command_stop(self, args: list[str]) -> None:
+        self._stop_monitor()
+
+    def command_restart(self, args: list[str]) -> None:
+        self._stop_monitor()
+        self._start_monitor()
+
+    def _start_monitor(self) -> None:
+        if self._process is not None and self._process.poll() is None:
+            self._print("[yellow]the monitor is already running[/yellow]")
+            return
+
+        missing = self.ctx.missing_required()
+        if missing:
+            self._error(
+                "configure first: " + ", ".join(dict.fromkeys(missing))
+                + " (use `setup` or `set`)"
+            )
+            return
+        problem = capture_permission_problem()
+        if problem:
+            self._error(problem)
+            return
+
+        command = [
+            sys.executable,
+            "-m",
+            "netaresenal.cli",
+            "run",
+            "--config",
+            str(self.ctx.config_path),
+            "--env-file",
+            str(self.ctx.env_path),
+        ]
+        try:
+            self._process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+        except OSError as exc:
+            self._error(f"could not start the monitor: {exc}")
+            return
+        self.ctx.state = "running"
+        self._pump_thread = threading.Thread(
+            target=self._pump_process, args=(self._process,), daemon=True
+        )
+        self._pump_thread.start()
+        self._ok("monitor started")
+
+    def _stop_monitor(self) -> None:
+        process = self._process
+        if process is None or process.poll() is not None:
+            return
+        process.terminate()
+        try:
+            process.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        self._process = None
+        self.ctx.state = "stopped"
+        self._print("[yellow]monitor stopped[/yellow]")
+
+    def _pump_process(self, process: subprocess.Popen[str]) -> None:
+        assert process.stdout is not None
+        for line in process.stdout:
+            self._write(line.rstrip())
+        if self._process is process:
+            self._process = None
+            self.ctx.state = "stopped" if process.returncode == 0 else "error"
+
+    # -- events / traffic / packets ---------------------------------------
+    def command_events(self, args: list[str]) -> None:
+        limit = 20
+        if args:
+            try:
+                limit = max(1, min(int(args[0]), 500))
+            except ValueError:
+                self._error(f"invalid count {args[0]!r}")
+                return
+        db_path = resolve_storage_path(self.ctx.config.storage.db_path)
+        db: Database | None = None
+        try:
+            db = Database(db_path)
+            rows = db.recent_findings(limit)
+        except Exception as exc:
+            self._error(f"could not read events: {exc}")
+            return
+        finally:
+            if db is not None:
+                db.close()
+
+        if not rows:
+            self._print("[dim]no events recorded yet[/dim]")
+            return
+        table = Table(title=f"Recent events ({len(rows)})", box=None)
+        table.add_column("Time")
+        table.add_column("Severity")
+        table.add_column("Detector")
+        table.add_column("Source")
+        table.add_column("Destination")
+        table.add_column("Summary", overflow="fold")
+        for row in rows:
+            severity = str(row.get("final_severity", "")).upper()
+            style = _SEVERITY_STYLE.get(severity, "")
+            detector = str(row.get("detector", ""))
+            if row.get("kind") == "review":
+                detector = "llm-review"
+            table.add_row(
+                Text(self._local_time(row.get("created_at"))),
+                Text(severity, style=style),
+                Text(detector),
+                Text(str(row.get("src_ip") or "-")),
+                Text(str(row.get("dst_ip") or "-")),
+                Text(str(row.get("summary", ""))),
+            )
+        self._print(table)
+
+    def command_traffic(self, args: list[str]) -> None:
+        seconds = self._parse_seconds(args, default=5)
+        self._print(f"[dim]capturing for {seconds}s...[/dim]")
+        packets: list[dict[str, Any]] = []
+
+        def emit(packet: Any) -> None:
+            packets.append(
+                {
+                    "timestamp": packet.timestamp,
+                    "src_ip": packet.src_ip,
+                    "dst_ip": packet.dst_ip,
+                    "src_port": packet.src_port,
+                    "dst_port": packet.dst_port,
+                    "protocol": packet.protocol,
+                    "length": packet.length,
+                    "dns_query": packet.dns_query,
+                }
+            )
+
+        self._sniff(seconds, emit)
+        snapshot = analyze_traffic(packets, window_seconds=seconds)
+        if snapshot.packet_count == 0:
+            self._print("[dim]no packets captured[/dim]")
+            return
+        self._render_traffic(snapshot, seconds)
+
+    def command_packets(self, args: list[str]) -> None:
+        seconds = self._parse_seconds(args, default=10)
+        self._print(f"[dim]streaming packets for {seconds}s (Ctrl+C to stop early)...[/dim]")
+        self._sniff(seconds, self._emit_packet)
+        self._print("[dim]capture finished[/dim]")
+
+    @staticmethod
+    def _parse_seconds(args: list[str], *, default: int) -> int:
+        if not args:
+            return default
+        try:
+            return max(1, min(int(args[0]), 300))
+        except ValueError:
+            return default
+
+    def _sniff(self, seconds: int, emit: Any) -> None:
+        """Run a short on-demand tshark capture, calling ``emit`` per packet."""
+
+        command = build_tshark_command(
+            interface=self.ctx.config.capture.interface,
+            bpf_filter=self.ctx.config.capture.bpf_filter,
+        )
+        # tshark's own autostop makes the on-demand capture end even when the
+        # interface is idle and no packets ever reach stdout.
+        command[1:1] = ["-a", f"duration:{seconds}"]
+        try:
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+        except OSError as exc:
+            self._error(f"could not start capture: {exc}")
+            return
+        self._sniff_process = process
+        deadline = time.monotonic() + seconds
+        try:
+            assert process.stdout is not None
+            for line in process.stdout:
+                if time.monotonic() > deadline:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    packet = parse_ek_packet(json.loads(line))
+                except (json.JSONDecodeError, ValueError):
+                    continue
+                if packet is not None:
+                    emit(packet)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+            self._sniff_process = None
+
+    def _emit_packet(self, packet: Any) -> None:
+        timestamp = time.strftime("%H:%M:%S", time.localtime(packet.timestamp))
+        source = str(packet.src_ip or "-")
+        destination = str(packet.dst_ip or "-")
+        if packet.src_port is not None:
+            source += f":{packet.src_port}"
+        if packet.dst_port is not None:
+            destination += f":{packet.dst_port}"
+        info = str(packet.info or "")[:80]
+        protocol = str(packet.protocol or "?")
+        length = str(packet.length or 0)
+        self._write(
+            f"{timestamp}  {protocol:<8} {source:<22} -> {destination:<22} "
+            f"{length:>6}  {info}"
+        )
+
+    def _render_traffic(self, snapshot: Any, seconds: int) -> None:
+        overview = Text()
+        overview.append(f"Traffic (last {seconds}s): ", style="bold")
+        overview.append(f"{snapshot.packet_count} packets", style="bold")
+        overview.append(f" · {snapshot.packets_per_second:.0f} pkt/s", style="bold cyan")
+        overview.append(f" · {self._human_bytes(snapshot.byte_count)}", style="bold")
+        overview.append(f" · {snapshot.flow_count} flows", style="bold")
+        overview.append(f" · {snapshot.external_hosts} external hosts", style="bold")
+        self._print(overview)
+
+        talkers = Table(title="Top talkers", box=None, pad_edge=False)
+        talkers.add_column("Host")
+        talkers.add_column("Packets")
+        talkers.add_column("Bytes")
+        for item in snapshot.top_talkers:
+            talkers.add_row(
+                Text(str(item["host"])),
+                Text(str(item["packets"])),
+                Text(self._human_bytes(item["bytes"])),
+            )
+        self._print(talkers)
+
+        if snapshot.beacons:
+            beacons = Table(title="Beaconing candidates", box=None, pad_edge=False)
+            beacons.add_column("Flow")
+            beacons.add_column("Interval")
+            beacons.add_column("Jitter")
+            for item in snapshot.beacons:
+                beacons.add_row(
+                    Text(str(item["flow"])),
+                    Text(f"{item['interval_seconds']:.1f}s"),
+                    Text(f"{item['jitter']:.0%}"),
+                )
+            self._print(beacons)
+
+    @staticmethod
+    def _human_bytes(value: float) -> str:
+        for unit in ("B", "KB", "MB", "GB", "TB"):
+            if abs(value) < 1024 or unit == "TB":
+                return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
+            value /= 1024
+        return f"{value:.1f} TB"
+
+    # -- interfaces / wifi -------------------------------------------------
+    def command_interfaces(self, args: list[str]) -> None:
+        infos = list_interfaces()
+        if not infos:
+            self._print("[dim]no network interfaces detected[/dim]")
+            return
+        table = Table(title="Interfaces", box=None)
+        table.add_column("Interface")
+        table.add_column("Addresses")
+        table.add_column("Type")
+        table.add_column("Mode")
+        table.add_column("Default")
+        for info in infos:
+            wireless = interface_wireless_info(info.name)
+            if wireless["monitor_mode"]:
+                mode = "monitor"
+            elif wireless["wireless"]:
+                mode = "Wi-Fi (managed)"
+            else:
+                mode = "wired"
+            kind = f"USB · {info.usb_name}" if info.is_usb else "physical"
+            table.add_row(
+                Text(info.name),
+                Text(", ".join(info.addresses) or "no address"),
+                Text(kind),
+                Text(mode),
+                Text("yes" if info.is_default else ""),
+            )
+        self._print(table)
+
+    def _wifi_seconds(self, args: list[str], default: int) -> int | None:
+        if not args:
+            return default
+        try:
+            value = int(args[0])
+        except ValueError:
+            self._error(f"invalid duration {args[0]!r}")
+            return None
+        if not 1 <= value <= 3600:
+            self._error("duration must be between 1 and 3600 seconds")
+            return None
+        return value
+
+    def _wifi_count(self, args: list[str], default: int) -> int:
+        if not args:
+            return default
+        try:
+            value = int(args[0])
+        except ValueError:
+            self._error(f"invalid packet count {args[0]!r}")
+            return default
+        return max(1, min(value, 1000))
+
+    def _wifi_target_or_error(self) -> dict[str, object] | None:
+        if self._wifi_target is None:
+            self._error("no target selected; run `scan`, then `target <n>`")
+            return None
+        return self._wifi_target
+
+    def _wifi_show_aps(
+        self, aps: list[dict[str, object]], *, reset_target: bool = True
+    ) -> None:
+        self._wifi_aps = aps
+        if reset_target:
+            self._wifi_target = None
+        table = Table(title="Access points", box=None)
+        table.add_column("#", justify="right")
+        table.add_column("SSID")
+        table.add_column("BSSID")
+        table.add_column("Channel", justify="right")
+        table.add_column("Signal", justify="right")
+        for index, ap in enumerate(aps, start=1):
+            signal = (
+                f"{ap['signal']:.0f} dBm"
+                if isinstance(ap.get("signal"), (int, float))
+                else "-"
+            )
+            table.add_row(
+                Text(str(index)),
+                Text(str(ap.get("ssid") or "<hidden>")),
+                Text(str(ap.get("bssid") or "")),
+                Text(str(ap.get("channel") or "-")),
+                Text(signal),
+            )
+        self._print(table)
+        self._print(Text("select one with `target <n>`", style="dim"))
+
+    def command_wifi(self, args: list[str]) -> None:
+        if not args:
+            self._print(
+                "usage: wifi status|setup [driver|monitor]|install|scan [s]|list|"
+                "target <n>|kick [n]|handshake [s]|wpscrack [wordlist]|pcap [s]|"
+                "channel <n>|restore"
+            )
+            return
+
+        sub, rest = args[0].lower(), args[1:]
+        iface = self.ctx.config.capture.interface
+
+        if sub == "status":
+            info = interface_wireless_info(iface)
+            missing = wifi_toolkit.missing_dependencies()
+            text = Text()
+            text.append(f"interface: {iface}\n")
+            text.append(f"wireless: {'yes' if info['wireless'] else 'no'}\n")
+            text.append(
+                f"mode: {'monitor' if info['monitor_mode'] else 'managed'}\n"
+            )
+            driver = interface_driver(iface)
+            text.append(f"driver: {driver or 'unknown'}\n")
+            text.append(
+                "tools: "
+                + ("ready" if not missing else "missing " + ", ".join(missing))
+                + "\n"
+            )
+            if self._wifi_target is not None:
+                text.append(
+                    f"target: {self._wifi_target.get('ssid')} "
+                    f"({self._wifi_target.get('bssid')}) "
+                    f"channel {self._wifi_target.get('channel')}"
+                )
+            else:
+                text.append("target: none")
+            self._print(text)
+        elif sub in {"install", "deps"}:
+            missing = wifi_toolkit.missing_dependencies()
+            if not missing:
+                self._ok("all Wi-Fi tools are installed")
+            else:
+                self._print(Text("missing tools: " + ", ".join(missing), style="yellow"))
+                self._print(Text(wifi_toolkit.install_hint(missing), style="dim"))
+        elif sub in {"setup", "prepare"}:
+            if not rest:
+                self._print(
+                    Text(
+                        "preparing adapter, driver, and monitor mode...", style="dim"
+                    )
+                )
+                ok, message, previous = wifi_toolkit.prepare(iface)
+                self._wifi_nm_state = previous
+                if ok:
+                    self._wifi_monitor_active = True
+                    self._ok(message)
+                else:
+                    self._error(message)
+                return
+            action, options = rest[0].lower(), rest[1:]
+            if action == "driver":
+                if not options:
+                    current = interface_driver(iface)
+                    self._print(Text(f"current driver: {current or 'unknown'}"))
+                    self._print(
+                        Text(
+                            f"preferred: {wifi_toolkit.preferred_driver()}  "
+                            f"fallback: {wifi_toolkit.fallback_driver()}",
+                            style="dim",
+                        )
+                    )
+                    self._print(
+                        Text(
+                            "usage: setup driver <preferred|fallback|<name>>",
+                            style="dim",
+                        )
+                    )
+                    return
+                choice = options[0].lower()
+                if choice in {"preferred", "monitor"}:
+                    driver_target = wifi_toolkit.preferred_driver()
+                elif choice in {"fallback", "managed"}:
+                    driver_target = wifi_toolkit.fallback_driver()
+                else:
+                    driver_target = choice
+                self._print(
+                    Text(
+                        f"switching {iface} to driver {driver_target}...",
+                        style="dim",
+                    )
+                )
+                ok, message = switch_driver(iface, driver_target)
+                if ok:
+                    self._wifi_monitor_active = False
+                (self._ok if ok else self._error)(message)
+            elif action == "monitor":
+                if not options or options[0] not in {"on", "off"}:
+                    self._print("usage: wifi setup monitor on|off")
+                    return
+                enable = options[0] == "on"
+                ok, message = set_monitor_mode(iface, enable=enable)
+                if ok:
+                    self._wifi_monitor_active = enable
+                (self._ok if ok else self._error)(message)
+            else:
+                self._print(
+                    "usage: wifi setup [driver [preferred|fallback|<name>] | "
+                    "monitor on|off]"
+                )
+        elif sub == "scan":
+            seconds = self._wifi_seconds(rest, wifi_toolkit.DEFAULT_SCAN_SECONDS)
+            if seconds is None:
+                return
+            info = interface_wireless_info(iface)
+            if not info["wireless"]:
+                self._error(f"{iface} is not a wireless interface")
+                return
+            if not info["monitor_mode"]:
+                self._error("interface is not in monitor mode; run `setup` first")
+                return
+            popup = wifi_toolkit.xterm_scan_available()
+            window = " in an xterm window" if popup else ""
+            self._print(
+                Text(
+                    f"scanning with airodump-ng for {seconds}s{window}...",
+                    style="dim",
+                )
+            )
+            aps, error = wifi_toolkit.scan(iface, seconds=seconds, popup=popup)
+            if error:
+                self._error(error)
+                return
+            if not aps:
+                self._print(Text("no networks found", style="dim"))
+                return
+            self._wifi_show_aps(aps)
+        elif sub == "list":
+            if not self._wifi_aps:
+                self._error("no scan results yet; run `scan` first")
+                return
+            self._wifi_show_aps(self._wifi_aps, reset_target=False)
+        elif sub == "target":
+            if not rest:
+                self._print("usage: wifi target <n>")
+                return
+            if not self._wifi_aps:
+                self._error("no scan results yet; run `scan` first")
+                return
+            try:
+                index = int(rest[0])
+            except ValueError:
+                self._error(f"invalid target {rest[0]!r}")
+                return
+            if not 1 <= index <= len(self._wifi_aps):
+                self._error(f"target must be between 1 and {len(self._wifi_aps)}")
+                return
+            self._wifi_target = self._wifi_aps[index - 1]
+            self._ok(
+                f"target: {self._wifi_target.get('ssid')} "
+                f"({self._wifi_target.get('bssid')}) "
+                f"channel {self._wifi_target.get('channel')}"
+            )
+        elif sub in {"kick", "deauth"}:
+            target = self._wifi_target_or_error()
+            if target is None:
+                return
+            count = self._wifi_count(rest, wifi_toolkit.DEFAULT_DEAUTH_COUNT)
+            channel = target.get("channel")
+            ok, message = wifi_toolkit.deauth(
+                iface,
+                str(target.get("bssid") or ""),
+                channel if isinstance(channel, int) else None,
+                count=count,
+            )
+            (self._ok if ok else self._error)(message)
+        elif sub in {"handshake", "capture"}:
+            target = self._wifi_target_or_error()
+            if target is None:
+                return
+            seconds = self._wifi_seconds(
+                rest, wifi_toolkit.DEFAULT_HANDSHAKE_SECONDS
+            )
+            if seconds is None:
+                return
+            channel = target.get("channel")
+            self._print(
+                Text(
+                    f"capturing handshake for {seconds}s while deauthing clients...",
+                    style="dim",
+                )
+            )
+            path, error = wifi_toolkit.capture_handshake(
+                iface,
+                str(target.get("bssid") or ""),
+                channel if isinstance(channel, int) else None,
+                seconds=seconds,
+            )
+            if error:
+                self._error(error)
+                return
+            assert path is not None
+            self._wifi_handshake = path
+            self._wifi_handshake_bssid = str(target.get("bssid") or "") or None
+            self._ok(f"handshake saved: {path}")
+            self._print(Text("crack it with: wpscrack <wordlist>", style="dim"))
+        elif sub in {"wpscrack", "wpa"}:
+            target = self._wifi_target_or_error()
+            if target is None:
+                return
+            wordlist = rest[0] if rest else str(wifi_toolkit.wordlist_path())
+            bssid = str(target.get("bssid") or "") or None
+            channel = target.get("channel")
+            path = self._wifi_handshake
+            if path is None or not path.exists() or self._wifi_handshake_bssid != bssid:
+                self._print(
+                    Text(
+                        "capturing a handshake, then cracking it with "
+                        f"{wordlist}...",
+                        style="dim",
+                    )
+                )
+                path, error = wifi_toolkit.capture_handshake(
+                    iface,
+                    bssid or "",
+                    channel if isinstance(channel, int) else None,
+                    seconds=wifi_toolkit.DEFAULT_HANDSHAKE_SECONDS,
+                )
+                if error:
+                    self._error(error)
+                    return
+                assert path is not None
+                self._wifi_handshake = path
+                self._wifi_handshake_bssid = bssid
+                self._ok(f"handshake saved: {path}")
+            else:
+                self._print(Text(f"cracking with {wordlist}...", style="dim"))
+            ok, message, log_path = wifi_toolkit.crack(path, wordlist, bssid)
+            (self._ok if ok else self._error)(message)
+            self._print(Text(f"log: {log_path}", style="dim"))
+        elif sub in {"pcap", "dump"}:
+            target = self._wifi_target_or_error()
+            if target is None:
+                return
+            seconds = self._wifi_seconds(rest, wifi_toolkit.DEFAULT_PCAP_SECONDS)
+            if seconds is None:
+                return
+            channel = target.get("channel")
+            self._print(Text(f"capturing pcap for {seconds}s...", style="dim"))
+            path, error = wifi_toolkit.capture_pcap(
+                iface,
+                str(target.get("bssid") or ""),
+                channel if isinstance(channel, int) else None,
+                seconds=seconds,
+            )
+            if error:
+                self._error(error)
+                return
+            self._ok(f"pcap saved: {path}")
+        elif sub == "channel":
+            if not rest:
+                self._print("usage: wifi channel <n>")
+                return
+            try:
+                channel = int(rest[0])
+            except ValueError:
+                self._error(f"invalid channel {rest[0]!r}")
+                return
+            ok, message = set_channel(iface, channel)
+            (self._ok if ok else self._error)(message)
+        elif sub in {"restore", "cleanup"}:
+            message = wifi_toolkit.restore(iface, self._wifi_nm_state)
+            self._wifi_monitor_active = False
+            self._wifi_nm_state = "unknown"
+            self._ok(message)
+        else:
+            self._error(f"unknown wifi subcommand {sub!r}")
+
+    # -- providers / validate / doctor / alert / replay -------------------
+    def command_providers(self, args: list[str]) -> None:
+        check = bool(args) and args[0] == "check"
+        cfg = self.ctx.config
+        table = Table(title="LLM providers", box=None)
+        table.add_column("Provider")
+        table.add_column("Active")
+        table.add_column("Configured")
+        if check:
+            table.add_column("Status")
+            results = {r.provider.value: r for r in check_all_providers(cfg)}
+        for info in PROVIDERS:
+            probe = cfg.secrets.model_copy(update={"llm_provider": info.provider})
+            api_key, base_url, model = probe.provider_settings()
+            configured = bool(base_url.strip() and model.strip())
+            if info.requires_key:
+                configured = configured and bool(api_key.strip())
+            active = "yes" if info.provider is cfg.secrets.llm_provider else ""
+            row = [info.label, active, "yes" if configured else "no"]
+            if check:
+                result = results.get(info.provider.value)
+                if result is None:
+                    row.append("[dim]not checked[/dim]")
+                elif result.ok:
+                    row.append(f"[green]OK[/green] ({result.latency_ms:.0f} ms)")
+                elif not result.configured:
+                    row.append("[yellow]missing[/yellow]")
+                else:
+                    row.append("[red]FAIL[/red]")
+            table.add_row(*row)
+        self._print(table)
+
+    def command_validate(self, args: list[str]) -> None:
+        self._run_cli(["validate", "--offline"])
+
+    def command_doctor(self, args: list[str]) -> None:
+        self._run_cli(["doctor"])
+
+    def _run_cli(self, argv: list[str]) -> None:
+        command = [
+            sys.executable,
+            "-m",
+            "netaresenal.cli",
+            *argv,
+            "--config",
+            str(self.ctx.config_path),
+            "--env-file",
+            str(self.ctx.env_path),
+        ]
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+        except OSError as exc:
+            self._error(f"could not run command: {exc}")
+            return
+        self._write(result.stdout.rstrip())
+        if result.returncode != 0 and result.stderr.strip():
+            self._write(result.stderr.rstrip())
+
+    def command_alert(self, args: list[str]) -> None:
+        if not args or args[0] != "test":
+            self._print("usage: alert test [low|medium|high|critical]")
+            return
+        severity = Severity.HIGH
+        if len(args) > 1:
+            try:
+                severity = Severity(args[1].lower())
+            except ValueError:
+                self._error(f"invalid severity {args[1]!r}")
+                return
+        channels = build_channels(self.ctx.config)
+        if not channels:
+            self._error("no deliverable alert channels are configured")
+            return
+        alert = build_test_alert(severity)
+        for channel in channels:
+            ok = channel.send(alert)
+            text = Text(f"{channel.name:<12} ")
+            text.append("sent" if ok else "failed", style="green" if ok else "red")
+            self._print(text)
+            channel.close()
+
+    def command_replay(self, args: list[str]) -> None:
+        if not args:
+            self._print("usage: replay <file>")
+            return
+        path = Path(args[0]).expanduser()
+        if not path.exists():
+            self._error(f"file not found: {path}")
+            return
+        result = replay_file(
+            path,
+            config_path=str(self.ctx.config_path),
+            env_path=str(self.ctx.env_path),
+            use_llm=False,
+        )
+        self._print(
+            f"replayed [bold]{result.packet_count}[/bold] packets in "
+            f"[bold]{result.window_count}[/bold] window(s); mode: {result.mode}"
+        )
+        if not result.items:
+            self._print("[dim]no detector fired[/dim]")
+            return
+        table = Table(title=f"Detected events ({len(result.items)})", box=None)
+        table.add_column("Severity")
+        table.add_column("Detector")
+        table.add_column("Source")
+        table.add_column("Destination")
+        table.add_column("Summary", overflow="fold")
+        for item in sorted(result.items, key=lambda e: severity_rank(e.final_severity), reverse=True):
+            style = _SEVERITY_STYLE.get(item.final_severity.value.upper(), "")
+            table.add_row(
+                Text(item.final_severity.value.upper(), style=style),
+                Text(item.event.detector),
+                Text(item.event.src_ip or "-"),
+                Text(item.event.dst_ip or "-"),
+                Text(item.analysis.summary),
+            )
+        self._print(table)
+
+    # -- ticker ------------------------------------------------------------
+    def command_ticker(self, args: list[str]) -> None:
+        if not args or args[0] not in {"on", "off"}:
+            self._print("usage: ticker on|off")
+            return
+        if args[0] == "on":
+            if self._ticker_thread is not None and self._ticker_thread.is_alive():
+                self._print("[yellow]ticker already running[/yellow]")
+                return
+            self._ticker_stop.clear()
+            self._ticker_thread = threading.Thread(target=self._ticker_loop, daemon=True)
+            self._ticker_thread.start()
+            self._ok("ticker started")
+        else:
+            self._ticker_stop.set()
+            self._print("[dim]ticker stopped[/dim]")
+
+    def _ticker_loop(self) -> None:
+        db_path = resolve_storage_path(self.ctx.config.storage.db_path)
+        while not self._ticker_stop.is_set():
+            try:
+                db = Database(db_path)
+                rows = db.recent_findings(10, since=self._last_seen or None)
+                db.close()
+            except Exception:
+                break
+            for row in rows:
+                key = (
+                    str(row.get("created_at") or ""),
+                    str(row.get("detector") or ""),
+                    str(row.get("src_ip") or ""),
+                    str(row.get("dst_ip") or ""),
+                    str(row.get("summary") or ""),
+                )
+                if key in self._seen_findings:
+                    continue
+                self._seen_findings.add(key)
+                severity = str(row.get("final_severity", "")).upper()
+                self._write(
+                    f"[{severity}] {row.get('detector')} {row.get('src_ip') or '-'} -> "
+                    f"{row.get('dst_ip') or '-'} : {row.get('summary')}"
+                )
+                self._last_seen = str(row.get("created_at") or self._last_seen)
+            self._ticker_stop.wait(2.0)
+
+    # -- setup -------------------------------------------------------------
+    def command_setup(self, args: list[str]) -> None:
+        from prompt_toolkit import prompt as pt_prompt
+
+        try:
+            self._guided_setup(pt_prompt)
+        except (KeyboardInterrupt, EOFError):
+            self._print("\n[dim]setup cancelled[/dim]")
+
+    def _guided_setup(self, pt_prompt: Any) -> None:
+        self._print("netaresenal first-run setup (Ctrl+C cancels)")
+
+        infos = list_interfaces()
+        if infos:
+            self._print(Text("Interfaces:"))
+            for interface in infos:
+                self._print(
+                    Text(
+                        f"  {interface.name}  "
+                        f"({', '.join(interface.addresses) or 'no address'})"
+                    )
+                )
+            default = self.ctx.config.capture.interface
+            iface = pt_prompt(f"interface [{default}]: ", default=default).strip() or default
+            self.ctx.config = _apply_set_checked(self.ctx, "capture.interface", iface)
+
+        provider = pt_prompt(
+            "provider (ollama|openai|deepseek|anthropic|custom): ",
+            default=self.ctx.config.secrets.llm_provider.value,
+        ).strip()
+        self.ctx.config = _apply_set_checked(self.ctx, "llm.provider", provider)
+
+        provider_meta = provider_info(self.ctx.config.secrets.llm_provider)
+        _, base_url, model = self.ctx.config.secrets.provider_settings()
+        base_url = (
+            pt_prompt(f"{provider_meta.label} base URL [{base_url}]: ", default=base_url).strip()
+            or base_url
+        )
+        model = (
+            pt_prompt(f"{provider_meta.label} model [{model}]: ", default=model).strip() or model
+        )
+        self.ctx.config = _apply_set_checked(self.ctx, "llm.base_url", base_url)
+        self.ctx.config = _apply_set_checked(self.ctx, "llm.model", model)
+        if provider_meta.requires_key:
+            key = pt_prompt(f"{provider_meta.label} API key: ", is_password=True).strip()
+            if key:
+                self.ctx.config = _apply_set_checked(self.ctx, "llm.api_key", key)
+
+        ok, message = self.ctx.save()
+        (self._ok if ok else self._error)(message)
+        if ok:
+            self._print(
+                Text("Next: ", style="dim")
+                + Text("run", style="bold")
+                + Text(" to start monitoring, or ", style="dim")
+                + Text("validate", style="bold")
+                + Text(".", style="dim")
+            )
+
+    # -- shared helpers ----------------------------------------------------
+    @staticmethod
+    def _local_time(value: Any) -> str:
+        from datetime import datetime
+
+        text = str(value or "")
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return text[11:19] if len(text) >= 19 else text
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone()
+        return parsed.strftime("%H:%M:%S")
+
+
+def _apply_set_checked(ctx: ShellContext, key: str, value: str) -> AppConfig:
+    """Apply a ``set`` and raise on failure (used by the guided setup)."""
+
+    from .context import apply_set
+
+    try:
+        return apply_set(ctx.config, key, value)
+    except Exception as exc:
+        raise ValueError(f"{key}: {exc}") from exc
+
+
+__all__ = ["Shell"]

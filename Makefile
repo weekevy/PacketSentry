@@ -4,8 +4,8 @@ BIN := $(VENV)/bin
 VENV_STAMP := $(VENV)/.installed
 
 .DEFAULT_GOAL := help
-.PHONY: help venv install dev test cov lint format typecheck setup config run run-headless replay validate interfaces providers fix-capture \
-        docker-build docker-up docker-setup docker-config docker-tui clean
+.PHONY: help venv install dev test cov lint format typecheck setup config run run-headless replay validate interfaces providers doctor install-tools fix-capture \
+        docker-build docker-up docker-down docker-logs docker-tools clean
 
 help: ## Show this help.
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -27,7 +27,7 @@ test: venv ## Run the test suite.
 	$(BIN)/pytest
 
 cov: venv ## Run tests with coverage.
-	$(BIN)/pytest --cov=netsentinel --cov-report=term-missing
+	$(BIN)/pytest --cov=netaresenal --cov-report=term-missing
 
 lint: venv ## Run Ruff.
 	$(BIN)/ruff check src tests
@@ -36,49 +36,55 @@ format: venv ## Format with Ruff.
 	$(BIN)/ruff format src tests
 
 typecheck: venv ## Run mypy.
-	$(BIN)/mypy src/netsentinel
+	$(BIN)/mypy src/netaresenal
 
-setup: venv ## Run the interactive setup wizard.
-	$(BIN)/netsentinel setup
+setup: venv ## Open the shell and run guided first-run setup.
+	$(BIN)/netaresenal setup
 
-config: venv ## Open the interactive settings menu (LLM, alerts, theme, ...).
-	$(BIN)/netsentinel config
+config: venv ## Open the shell (or use `netaresenal config --show`).
+	$(BIN)/netaresenal config
 
-run: venv ## Open the full-screen control center (config, run, restart, logs).
-	$(BIN)/netsentinel tui
+run: venv ## Open the interactive shell (config, run, restart, events).
+	$(BIN)/netaresenal shell
 
-run-headless: venv ## Start the monitor without the TUI.
-	$(BIN)/netsentinel run
+run-headless: venv ## Start the monitor without the interactive shell.
+	$(BIN)/netaresenal run
 
 replay: venv ## Replay the bundled fixture with the mock LLM.
-	$(BIN)/netsentinel replay tests/fixtures/sample_packets.json --mock-llm
+	$(BIN)/netaresenal replay tests/fixtures/sample_packets.json --mock-llm
 
 validate: venv ## Validate config without network calls.
-	$(BIN)/netsentinel validate --offline
+	$(BIN)/netaresenal validate --offline
 
 interfaces: venv ## List interfaces and detected USB adapters.
-	$(BIN)/netsentinel interfaces
+	$(BIN)/netaresenal interfaces
 
 providers: venv ## Test every configured LLM provider connection.
-	$(BIN)/netsentinel providers --check
+	$(BIN)/netaresenal providers --check
 
-fix-capture: ## Grant dumpcap capture permissions (asks for sudo).
-	sudo ./scripts/install_tshark.sh
+doctor: venv ## Check host capture tools, permissions, and config.
+	$(BIN)/netaresenal doctor
 
-docker-build: ## Build the container image.
+install-tools: ## Install host capture/wireless tools and fix permissions (sudo).
+	sudo ./scripts/install_host_tools.sh
+
+fix-capture: ## Alias for install-tools (compatibility).
+	$(MAKE) install-tools
+
+docker-build: ## Build the analyzer image.
 	docker compose build
 
-docker-up: ## Build and start the container (first run shows the wizard).
-	docker compose up --build
+docker-up: ## Start the headless analyzer (run `make setup` first).
+	docker compose up -d --build
 
-docker-setup: ## Run the setup wizard in a one-off container.
-	docker compose run --rm netsentinel setup
+docker-down: ## Stop the analyzer and optional services.
+	docker compose down
 
-docker-config: ## Open the settings menu in a one-off container.
-	docker compose run --rm netsentinel config
+docker-logs: ## Follow analyzer logs.
+	docker compose logs -f netaresenal
 
-docker-tui: ## Open the full-screen control center in a one-off container.
-	docker compose run --rm netsentinel tui
+docker-tools: ## Run an offline job in the no-network tools container.
+	docker compose --profile tools run --rm tools validate --offline
 
 clean: ## Remove caches and generated runtime data.
 	rm -rf .pytest_cache .ruff_cache .mypy_cache build dist *.egg-info

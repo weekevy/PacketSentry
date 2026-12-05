@@ -7,24 +7,26 @@ from types import SimpleNamespace
 
 import pytest
 
-from netsentinel.capture import network
-from netsentinel.capture.network import (
+from netaresenal.capture import network
+from netaresenal.capture.network import (
     _freq_to_channel,
+    _parse_airodump_csv,
     _parse_iw_scan,
     default_gateway,
     ensure_monitor_driver,
     gateway_for_interface,
     interface_driver,
     interface_wireless_info,
+    passive_scan,
     scan_access_points,
     set_channel,
     set_monitor_mode,
     usb_device_id,
 )
-from netsentinel.capture.packet_parser import Packet
-from netsentinel.config.models import Severity
-from netsentinel.detectors import router_admin
-from netsentinel.detectors.router_admin import RouterAdminDetector
+from netaresenal.capture.packet_parser import Packet
+from netaresenal.config.models import Severity
+from netaresenal.detectors import router_admin
+from netaresenal.detectors.router_admin import RouterAdminDetector
 
 PARAMS = {
     "router_admin_ip": "192.168.1.1",
@@ -348,4 +350,53 @@ def test_set_channel_success(monkeypatch: pytest.MonkeyPatch) -> None:
     assert ran == [["/sbin/iw", "dev", "wlx1", "set", "channel", "6"]]
 
 
+def test_parse_airodump_csv() -> None:
+    output = (
+        "BSSID, First time seen, Last time seen, channel, Speed, Privacy, "
+        "Cipher, Authentication, Power, # beacons, # IV, LAN IP, ID-length, "
+        "ESSID, Key\n"
+        "AA:BB:CC:DD:EE:FF, 2026-12-02 10:00:00, 2026-12-02 10:00:10, 6, 130, "
+        "WPA2, CCMP, PSK, -45, 100, 0, 0.0.0.0, 8, HomeWifi,\n"
+        "11:22:33:44:55:66, 2026-12-02 10:00:00, 2026-12-02 10:00:10, 11, 130, "
+        "OPN, , , -60, 80, 0, 0.0.0.0, 5, OpenNet,\n"
+        "Station MAC, First time seen, Last time seen, Power, # packets, "
+        "BSSID, Probed ESSIDs\n"
+    )
 
+    aps = _parse_airodump_csv(output)
+
+    assert len(aps) == 2
+    first, second = aps
+    assert first["bssid"] == "AA:BB:CC:DD:EE:FF"
+    assert first["ssid"] == "HomeWifi"
+    assert first["channel"] == 6
+    assert first["signal"] == -45.0
+    assert second["bssid"] == "11:22:33:44:55:66"
+    assert second["ssid"] == "OpenNet"
+    assert second["channel"] == 11
+
+
+def test_parse_airodump_csv_hidden_ssid() -> None:
+    output = (
+        "BSSID, First time seen, Last time seen, channel, Speed, Privacy, "
+        "Cipher, Authentication, Power, # beacons, # IV, LAN IP, ID-length, "
+        "ESSID, Key\n"
+        "AA:BB:CC:DD:EE:FF, 2026-12-02 10:00:00, 2026-12-02 10:00:10, 1, 130, "
+        "WPA2, CCMP, PSK, -50, 10, 0, 0.0.0.0, 0, ,\n"
+    )
+
+    aps = _parse_airodump_csv(output)
+
+    assert len(aps) == 1
+    assert aps[0]["ssid"] == "<hidden>"
+    assert aps[0]["channel"] == 1
+
+
+def test_passive_scan_requires_airodump(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(network, "find_airodump", lambda: None)
+
+    aps, error = passive_scan("wlx1")
+
+    assert aps == []
+    assert error is not None
+    assert "airodump-ng" in error

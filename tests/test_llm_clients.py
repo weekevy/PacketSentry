@@ -8,19 +8,19 @@ from typing import Any
 import httpx
 import pytest
 
-from netsentinel.config.models import AppConfig, LLMProvider, Secrets, Severity
-from netsentinel.detectors.base import Event
-from netsentinel.errors import LLMError
-from netsentinel.llm import AnthropicClient, build_llm_client, provider_info
-from netsentinel.llm.base import (
+from netaresenal.config.models import AppConfig, LLMProvider, Secrets, Severity
+from netaresenal.detectors.base import Event
+from netaresenal.errors import LLMError
+from netaresenal.llm import AnthropicClient, build_llm_client, provider_info
+from netaresenal.llm.base import (
     LLMAnalysis,
     MockLLMClient,
     fallback_analysis,
     parse_llm_analysis,
 )
-from netsentinel.llm.ollama_client import OllamaClient
-from netsentinel.llm.openai_client import OpenAIClient
-from netsentinel.llm.prompts import SYSTEM_PROMPT, build_user_prompt
+from netaresenal.llm.ollama_client import OllamaClient
+from netaresenal.llm.openai_client import OpenAIClient
+from netaresenal.llm.prompts import SYSTEM_PROMPT, build_user_prompt
 
 VALID = {
     "severity": "high",

@@ -1,0 +1,27 @@
+"""Exception hierarchy used across netaresenal."""
+
+from __future__ import annotations
+
+
+class NetaresenalError(Exception):
+    """Base class for all expected netaresenal failures."""
+
+
+class ConfigError(NetaresenalError):
+    """Configuration is missing, malformed, or inconsistent."""
+
+
+class CaptureError(NetaresenalError):
+    """Packet capture could not be started or failed unexpectedly."""
+
+
+class LLMError(NetaresenalError):
+    """An LLM provider request failed or returned an unusable response."""
+
+
+class AlertError(NetaresenalError):
+    """An alert could not be delivered."""
+
+
+class WizardError(NetaresenalError):
+    """The guided interactive setup cannot continue."""

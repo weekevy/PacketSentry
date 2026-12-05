@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from netsentinel.capture.packet_parser import (
+from netaresenal.capture.packet_parser import (
     parse_ek_packet,
     parse_packet_dict,
 )

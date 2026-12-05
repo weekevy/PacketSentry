@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from netsentinel.analysis.traffic import analyze_traffic, is_private_ip
+from netaresenal.analysis.traffic import analyze_traffic, is_private_ip
 
 
 def packet(

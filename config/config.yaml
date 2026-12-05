@@ -1,4 +1,4 @@
-# NetSentinel-AI runtime configuration.
+# netaresenal runtime configuration.
 capture:
   interface: wlx306893553503
   bpf_filter: ip or arp
@@ -45,7 +45,7 @@ alerts:
   - desktop
   min_severity: medium
 storage:
-  db_path: data/netsentinel.db
+  db_path: data/netaresenal.db
   jsonl_path: data/events.jsonl
 ui:
   theme: mono

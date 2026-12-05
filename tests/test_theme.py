@@ -6,8 +6,8 @@ from io import StringIO
 
 from rich.console import Console
 
-from netsentinel.config.models import UITheme
-from netsentinel.tui.theme import (
+from netaresenal.config.models import UITheme
+from netaresenal.ui.theme import (
     apply_theme,
     normalize_theme,
     resolve_theme,

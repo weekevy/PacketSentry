@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 import yaml
 
-from netsentinel.config.loader import (
+from netaresenal.config.loader import (
     config_to_dict,
     is_first_run,
     load_all,
@@ -19,8 +19,8 @@ from netsentinel.config.loader import (
     write_config,
     write_env,
 )
-from netsentinel.config.models import LLMProvider, Secrets, Severity
-from netsentinel.errors import ConfigError
+from netaresenal.config.models import LLMProvider, Secrets, Severity
+from netaresenal.errors import ConfigError
 
 
 def base_config() -> dict[str, Any]:
@@ -48,7 +48,7 @@ def base_config() -> dict[str, Any]:
         },
         "alerts": {"enabled": ["telegram", "discord"], "min_severity": "medium"},
         "storage": {
-            "db_path": "data/netsentinel.db",
+            "db_path": "data/netaresenal.db",
             "jsonl_path": "data/events.jsonl",
         },
     }
@@ -91,7 +91,7 @@ def test_load_config_uses_defaults_for_empty_mapping(tmp_path: Path) -> None:
     cfg = load_config(config_path, tmp_path / "missing.env")
     assert cfg.capture.interface == "eth0"
     assert cfg.llm.enabled is True
-    assert cfg.storage.db_path == "data/netsentinel.db"
+    assert cfg.storage.db_path == "data/netaresenal.db"
 
 
 def test_missing_config_raises(tmp_path: Path) -> None:

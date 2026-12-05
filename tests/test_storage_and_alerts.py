@@ -7,14 +7,14 @@ from pathlib import Path
 
 import httpx
 
-from netsentinel.alerts.base import build_test_alert, format_alert_text
-from netsentinel.alerts.discord import DiscordChannel
-from netsentinel.alerts.telegram import TelegramChannel
-from netsentinel.config.models import Severity
-from netsentinel.detectors.base import Event
-from netsentinel.llm.base import LLMAnalysis
-from netsentinel.storage.db import Database
-from netsentinel.storage.events import EventStore, read_events
+from netaresenal.alerts.base import build_test_alert, format_alert_text
+from netaresenal.alerts.discord import DiscordChannel
+from netaresenal.alerts.telegram import TelegramChannel
+from netaresenal.config.models import Severity
+from netaresenal.detectors.base import Event
+from netaresenal.llm.base import LLMAnalysis
+from netaresenal.storage.db import Database
+from netaresenal.storage.events import EventStore, read_events
 
 
 def make_event() -> Event:
@@ -28,7 +28,7 @@ def make_event() -> Event:
 
 
 def test_database_round_trip(tmp_path: Path) -> None:
-    db = Database(tmp_path / "netsentinel.db")
+    db = Database(tmp_path / "netaresenal.db")
     try:
         event = make_event()
         analysis = LLMAnalysis(
@@ -74,7 +74,7 @@ def test_database_round_trip(tmp_path: Path) -> None:
 
 
 def test_review_findings_merge_into_dashboard(tmp_path: Path) -> None:
-    db = Database(tmp_path / "netsentinel.db")
+    db = Database(tmp_path / "netaresenal.db")
     try:
         event = make_event()
         analysis = LLMAnalysis(
@@ -117,7 +117,7 @@ def test_review_findings_merge_into_dashboard(tmp_path: Path) -> None:
 
 
 def test_clear_threats(tmp_path: Path) -> None:
-    db = Database(tmp_path / "netsentinel.db")
+    db = Database(tmp_path / "netaresenal.db")
     try:
         event = make_event()
         analysis = LLMAnalysis(
@@ -196,7 +196,7 @@ def test_telegram_channel_sends_html() -> None:
 def test_discord_channel_sends_embed() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
-        assert body["username"] == "NetSentinel-AI"
+        assert body["username"] == "netaresenal"
         assert body["embeds"][0]["title"].startswith("[HIGH]")
         assert body["allowed_mentions"] == {"parse": []}
         return httpx.Response(204)

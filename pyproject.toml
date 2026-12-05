@@ -3,13 +3,13 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "netsentinel-ai"
+name = "netaresenal"
 version = "0.3.0"
 description = "LLM-assisted network security monitoring agent with tshark capture, deterministic detectors, and pluggable alerts."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
-authors = [{ name = "NetSentinel-AI contributors" }]
+authors = [{ name = "netaresenal contributors" }]
 keywords = ["network-security", "ids", "tshark", "llm", "ollama", "monitoring"]
 classifiers = [
   "Development Status :: 4 - Beta",
@@ -29,8 +29,7 @@ dependencies = [
   "httpx>=0.27,<1",
   "typer>=0.12,<1",
   "rich>=13.7,<15",
-  "questionary>=2.0,<3",
-  "textual>=1.0,<2",
+  "prompt-toolkit>=3.0,<4",
   "scapy>=2.5,<3",
 ]
 
@@ -44,13 +43,14 @@ dev = [
 ]
 
 [project.scripts]
-netsentinel = "netsentinel.cli:app"
+netaresenal = "netaresenal.cli:app"
+netsentinel = "netaresenal.cli:app"   # compatibility alias for the old name
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-netsentinel = ["py.typed", "tui/*.tcss"]
+netaresenal = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -75,7 +75,7 @@ quote-style = "double"
 [tool.mypy]
 python_version = "3.11"
 mypy_path = "src"
-packages = ["netsentinel"]
+packages = ["netaresenal"]
 warn_unused_ignores = true
 warn_redundant_casts = true
 no_implicit_optional = true
@@ -84,7 +84,7 @@ disallow_untyped_defs = true
 ignore_missing_imports = true
 
 [tool.coverage.run]
-source = ["netsentinel"]
+source = ["netaresenal"]
 branch = true
 
 [tool.coverage.report]
