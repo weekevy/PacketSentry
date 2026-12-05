@@ -2,7 +2,7 @@
 
 ## Scope and authorized use
 
-NetSentinel-AI is a defensive network monitoring tool. It is intended only for
+netaresenal is a defensive network monitoring tool. It is intended only for
 networks you own or are explicitly authorized to administer. Capturing traffic
 on third-party networks, intercepting communications without consent, or using
 the tool to facilitate attacks is prohibited and may be illegal.
@@ -23,7 +23,7 @@ before public disclosure.
 
 ## Threat model
 
-NetSentinel-AI is designed for a trusted operator on a trusted host:
+netaresenal is designed for a trusted operator on a trusted host:
 
 - It runs with packet-capture privileges (`CAP_NET_RAW`, `CAP_NET_ADMIN`).
 - It reads secrets from `.env` and environment variables.
@@ -65,6 +65,10 @@ LLM output directly drive destructive automation.
 
 The provided image runs as root inside the container because live capture
 requires capabilities. The compose file grants only `NET_RAW` and `NET_ADMIN`
-and uses host networking so the container can see host interfaces. Mounting the
-checkout at `/app` persists `.env`, `config/`, and `data/`; ensure the host
-directory permissions are appropriate.
+and uses host networking so the container can see host interfaces. Only
+`config/` and `data/` are bind-mounted, and `.env` is loaded from the host with
+`env_file`; ensure the host directory permissions are appropriate.
+
+The interactive shell, guided setup, monitor mode, driver rebinding, and
+desktop notifications are intentionally host-only. They run with host
+kernel/wireless access and should not be granted to the container.

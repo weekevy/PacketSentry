@@ -1,8 +1,8 @@
-# NetSentinel-AI
+# netaresenal
 
 **LLM-assisted network security monitoring for networks you own or administer.**
 
-NetSentinel-AI captures traffic with `tshark` (Scapy fallback), runs seven
+netaresenal captures traffic with `tshark` (Scapy fallback), runs seven
 deterministic detectors over a rolling window, asks a local or remote LLM to
 explain suspicious events, stores everything in SQLite/JSONL, and pushes
 alerts to Telegram, Discord, or the desktop.
@@ -18,11 +18,12 @@ alerts to Telegram, Discord, or the desktop.
 
 - [Overview](#overview)
 - [Architecture](#architecture)
+- [Docker vs host: what runs where](#docker-vs-host-what-runs-where)
 - [Quickstart: Docker](#quickstart-docker)
 - [Quickstart: native Python](#quickstart-native-python)
-- [Control center (TUI)](#control-center-tui)
+- [Interactive shell](#interactive-shell)
 - [CLI reference](#cli-reference)
-- [Interactive settings menu](#interactive-settings-menu)
+- [Shell commands](#shell-commands)
 - [Configuration](#configuration)
 - [Detection logic](#detection-logic)
 - [LLM output contract](#llm-output-contract)
@@ -45,16 +46,16 @@ alerts to Telegram, Discord, or the desktop.
 | Detection | `port_scan`, `dns_tunnel`, `arp_spoof`, `traffic_spike`, `wifi_deauth`, `router_admin`, `beaconing` |
 | Analysis | Ollama, OpenAI, Anthropic Claude, DeepSeek, or any OpenAI-compatible endpoint |
 | Alerts | Telegram Bot API, Discord webhook, desktop notifications |
-| Storage | SQLite (`data/netsentinel.db`) + append-only JSONL (`data/events.jsonl`) |
-| Control center | Full-screen Textual TUI: tabs, live status, start/stop/restart, logs |
-| Setup | `rich` + `questionary` first-run wizard and re-runnable settings menu |
+| Storage | SQLite (`data/netaresenal.db`) + append-only JSONL (`data/events.jsonl`) |
+| Control shell | Single `prompt_toolkit` REPL with completion and history; bettercap-style commands |
+| Setup | Guided `setup` command inside the same shell; no separate wizard or menu |
 | Packaging | Docker/compose and a standard `pyproject.toml` venv path |
 | Tests | `pytest` with mocked HTTP transports and fixture packets |
 
 The detectors are deterministic and run first. The LLM is an **enrichment**
 layer: it never decides whether an event exists, and a provider outage never
 stops monitoring. If the LLM is disabled, unreachable, or returns malformed
-JSON, NetSentinel-AI falls back to a conservative heuristic analysis.
+JSON, netaresenal falls back to a conservative heuristic analysis.
 
 ---
 
@@ -111,80 +112,120 @@ and do not interrupt capture.
 
 ---
 
+## Docker vs host: what runs where
+
+netaresenal is split so container-friendly work stays in Docker and anything
+that touches the host kernel or wireless adapter stays native.
+
+| Piece | Where | Why |
+|---|---|---|
+| Headless analyzer (`netaresenal run`) | **Docker** | Pure userspace pipeline: capture -> detect -> LLM -> SQLite/JSONL -> alerts. Uses host networking plus `NET_RAW`/`NET_ADMIN`. |
+| Ollama | **Docker** (optional profile) | Isolated model server and model volume. |
+| Offline validate/replay/provider checks | **Docker** (`tools` profile, no network) | Reproducible CI-like runs without touching live traffic. |
+| Interactive shell | **Host** | Needs a real TTY, the host interface list, and can start/stop monitor-mode helpers. |
+| Guided `setup` command | **Host** | Writes `.env` and `config/config.yaml` in the checkout and needs a TTY. |
+| Monitor mode, channel control, driver rebind | **Host** | Needs the host kernel, wireless stack, `iw`/`airmon-ng`, and `sudo`. |
+| Desktop notifications | **Host** | Needs the desktop session's D-Bus/`notify-send`. |
+| USB Wi-Fi passthrough | **Host** | Fragile in containers; keep the adapter on the host. |
+
+Rule of thumb: **capture and analysis can be containerized; adapter and
+terminal control cannot.**
+
+---
+
 ## Quickstart: Docker
 
 ### Requirements
 
-- Linux host (Docker Desktop on macOS/Windows cannot see host interfaces
-  through `network_mode: host`).
+- Linux host. Docker Desktop on macOS/Windows cannot expose host interfaces
+  through `network_mode: host`.
 - Docker Engine with Compose v2.24+ (for `env_file.required: false`).
-- `NET_RAW` and `NET_ADMIN` capabilities (compose grants them).
+- Host tools installed by `scripts/install_host_tools.sh` (step 1).
 
-### First run
+### 1. Prepare the host (once)
 
-```bash
-git clone <your-fork-url> netsentinel-ai
-cd netsentinel-ai
-docker compose up --build
-```
-
-On the first run the container detects that no usable `.env` exists and drops
-into the interactive setup wizard. The wizard:
-
-1. Lists host interfaces and asks which one to monitor.
-2. Asks for Ollama, OpenAI, Anthropic Claude, DeepSeek, or a custom
-   OpenAI-compatible endpoint, then validates the provider health endpoint.
-3. Asks for Telegram/Discord/desktop channels and minimum alert severity.
-4. Writes `.env` (mode `0600`) and `config/config.yaml`.
-5. Offers to send a test alert.
-
-When the wizard finishes, the same container starts the monitor. Because the
-repository is mounted at `/app`, `.env`, `config/`, and `data/` persist across
-container re-creation.
-
-If you prefer a one-off setup step:
+The container captures on host interfaces but does not configure them. Install
+the host tools and create the config on the host:
 
 ```bash
-docker compose run --rm netsentinel setup
-docker compose up -d
-docker compose logs -f netsentinel
+git clone <your-fork-url> netaresenal
+cd netaresenal
+
+# tshark/dumpcap/tcpdump + iw/aircrack-ng + capture permissions
+sudo ./scripts/install_host_tools.sh
+
+# writes .env (0600) and config/config.yaml; needs an interactive terminal
+make setup
+
+# verify host capture + config
+make doctor
 ```
 
-To use the full-screen control center instead of the headless daemon:
+`make doctor` reports missing tools, capture permissions, and the install
+command. `./scripts/install_host_tools.sh --check` reports without changing
+anything.
+
+If you prefer to configure by hand:
 
 ```bash
-docker compose run --rm netsentinel tui
+cp .env.example .env && chmod 600 .env
+$EDITOR .env
+$EDITOR config/config.yaml
 ```
 
-### Optional local LLM with Ollama
+For Wi-Fi monitoring, put the adapter into monitor mode on the host before
+starting the container:
+
+```bash
+sudo netaresenal monitor-mode wlan0
+netaresenal monitor-mode wlan0 --status
+```
+
+Monitor mode is deliberately host-only: it needs the host kernel and adapter
+driver, and driver rebinding inside a container can hang the machine.
+
+### 2. Start the analyzer
+
+```bash
+docker compose up -d --build
+docker compose logs -f netaresenal
+```
+
+Compose runs `netaresenal run` in the `netaresenal` service with:
+
+- `network_mode: host` so tshark sees the real interfaces;
+- `NET_RAW` / `NET_ADMIN` so capture works without host capabilities;
+- `./config` and `./data` mounted, so settings and the SQLite/JSONL history
+  survive container re-creation;
+- `.env` loaded when present.
+
+The container does **not** run the interactive shell. If `.env` is
+missing it exits with instructions instead of waiting for input.
+
+### 3. Optional local LLM with Ollama
 
 ```bash
 docker compose --profile ollama up -d ollama
 docker compose exec ollama ollama pull mistral
 ```
 
-Then choose `Ollama` in the wizard (default base URL
-`http://localhost:11434`). With `network_mode: host`, the monitor reaches the
-published Ollama port on localhost.
+Choose `Ollama` in `make setup` (default base URL `http://localhost:11434`).
+With host networking the analyzer reaches Ollama on localhost.
 
-### Verify the Docker path
+### 4. Offline checks in Docker
 
 ```bash
-# Config and dependency checks without making an LLM request
-docker compose run --rm netsentinel validate --offline
-
-# Inspect the effective configuration with secrets redacted
-docker compose run --rm netsentinel config --show
-
-# Replay the bundled fixture with the offline mock LLM
-docker compose run --rm netsentinel replay tests/fixtures/sample_packets.json --mock-llm
+# no network, no packet capabilities
+docker compose --profile tools run --rm tools validate --offline
+docker compose --profile tools run --rm tools config --show
+docker compose --profile tools run --rm tools replay tests/fixtures/sample_packets.json --mock-llm
 ```
 
 The replay command should report **61 packets**, **1 window**, and four events
 (`port_scan`, `dns_tunnel`, `arp_spoof`, `traffic_spike`) in mock mode. It does
 not require `.env`, network access, or a running LLM.
 
-### Stop
+### 5. Stop
 
 ```bash
 docker compose down
@@ -194,11 +235,18 @@ docker compose down
 
 ## Quickstart: native Python
 
+Use the native path for the interactive shell, monitor mode, desktop
+notifications, and troubleshooting. It is also the simplest path if you do not
+want Docker at all.
+
 ### Requirements
 
 - Python 3.11+
-- `tshark`/`dumpcap` and `tcpdump` (install script below)
 - Linux/macOS; live capture needs packet-capture privileges
+- Host tools: `tshark`/`dumpcap`, `tcpdump`, `iw`, `aircrack-ng` (Wi-Fi),
+  `libnotify` (desktop alerts)
+
+### Install
 
 ```bash
 python3 -m venv .venv
@@ -206,44 +254,29 @@ source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e ".[dev]"
 
-# Debian/Ubuntu/Fedora/Arch helper; grants dumpcap capabilities
-sudo ./scripts/install_tshark.sh
-
-# First-run wizard writes .env and config/config.yaml
-netsentinel setup
-
-# Validate everything (skip the provider call with --offline)
-netsentinel validate
-
-# Open the full-screen control center (configure, start/stop/restart, logs)
-netsentinel tui
-
-# Or run the monitor headless (Docker / systemd style)
-netsentinel run
-
-# Change individual settings later without the TUI
-netsentinel config
+# Debian/Ubuntu, Fedora, Arch, openSUSE; installs tools + dumpcap ACL
+sudo ./scripts/install_host_tools.sh
+make doctor
 ```
 
-`make run` opens the control center; `make run-headless` starts the monitor
-without it.
-
-To run without the wizard, copy the example file and edit it:
+Run everything from this checkout:
 
 ```bash
-cp .env.example .env
-chmod 600 .env
-$EDITOR .env
-$EDITOR config/config.yaml
+make setup          # guided setup -> .env + config/config.yaml, then the shell
+make run            # interactive shell
+make run-headless   # monitor without the shell
+make doctor         # host tool/permission check
 ```
 
-`netsentinel run` automatically launches the wizard if `.env` is missing or
-does not contain a usable `LLM_PROVIDER`.
+`netaresenal setup` opens the interactive shell and starts the guided setup.
+`netaresenal run` never prompts: if the provider configuration is missing it
+fails with instructions, which keeps containers, CI, and systemd non-blocking.
 
 ### Capture privileges
 
 `tshark` needs `CAP_NET_RAW`/`CAP_NET_ADMIN` (or membership in the `wireshark`
-group). The install script sets capabilities on `dumpcap`:
+group). The install script sets capabilities on `dumpcap` and an ACL for your
+user:
 
 ```bash
 sudo setcap cap_net_raw,cap_net_admin=eip "$(command -v dumpcap)"
@@ -253,143 +286,154 @@ Do not run the whole agent as root unless your environment requires it.
 
 ---
 
-## Control center (TUI)
+## Interactive shell
 
-`make run` (or `netsentinel tui`) clears the terminal and opens a full-screen
-Textual application with a pure black OLED theme, a compact status bar at the
-top, tabbed windows, and a compact action bar at the bottom right.
+`make run`, `netaresenal shell`, or `netaresenal config` opens a single terminal
+prompt. The old full-screen TUI and questionary menus are gone: this is a
+bettercap-style REPL with `prompt_toolkit` completion and history (stored in
+`~/.netaresenal_history`). It uses `rich` for tables and colors but never takes
+over the screen.
 
-| Tab | Contents |
+```bash
+$ netaresenal shell
+netaresenal 0.3.0  ·  signal, not noise.
+Type help for commands, quit to exit.
+netaresenal > wifi
+wifi — Monitor mode, access-point scans, deauth, handshakes, and pcaps.
+  status      Report adapter, driver, mode, and tools.
+  setup       Check adapter, switch driver, release NetworkManager, toggle monitor.
+  install     List missing Wi-Fi tools and install hints.
+  scan        Scan for nearby networks in a live airodump-ng window.
+  list        Show the access points from the last scan.
+  target      Select an access point from the last scan.   usage: target <n>
+  ...
+Type `exit` to return to the main menu, or `help <command>` for usage.
+netaresenal/wifi > scan
+  (airodump-ng opens in a large xterm window on the right)
+netaresenal/wifi > exit
+netaresenal > monitor
+netaresenal/monitor > run
+```
+
+The prompt starts at the **main menu**. Typing a module name enters that
+module's directory: the prompt changes to `netaresenal/<module>` and only that
+module's commands are listed and accepted. `exit` (or `back`) returns to the
+main menu. Commands can still be run one-shot from the main menu, for example
+`config get capture.interface` or `wifi scan`.
+
+| Module | Commands inside |
 |---|---|
-| Threats | Recent detector alerts and LLM review findings in one timeline, using the full window height. Run state, provider/model, interface, and counts live in the top status bar. |
-| Packets | Live raw tshark packet feed with time, protocol, source, destination, bytes, and the Wireshark info column. Starts automatically on launch. A Filter popup narrows the feed to matching traffic (e.g. an IP, `http`, `GET`, `dns`). |
-| Review | Live LLM review of five-second flow batches. Suspicious flows show severity, confidence, summary, and the exact flow/IP/packet evidence. |
-| Traffic | Rolling 120-second analytics: throughput, top talkers, protocol mix, external destinations, beaconing candidates, and upload/download asymmetry. |
-| Configuration | API, Capture, Detection (all thresholds), Alerts, Storage, and Appearance/theme. Save, Reload, and Validate in one place. |
-| Logs | Live monitor output, validation output, and a clear button. |
+| `wifi` | `status`, `setup [driver [preferred\|fallback\|<name>] \| monitor on\|off]`, `install`, `scan [s]`, `list`, `target <n>`, `kick [n]`, `handshake [s]`, `wpscrack [wordlist]`, `pcap [s]`, `channel <n>`, `restore` |
+| `sniff` (`sniffing`, `capture`) | `packets`, `traffic`, `interfaces`, `replay <file>` |
+| `monitor` | `run`, `start`, `stop`, `restart`, `status`, `events`, `ticker on\|off` |
+| `config` | `set`, `get`, `show`, `save`, `reload`, `setup` |
+| `detectors` | `list`, `on <name>`, `off <name>` |
+| `alerts` | `list`, `on <name>`, `off <name>`, `test [severity]` |
+| `providers` | `list`, `check` |
+| `diagnostics` | `validate`, `doctor` |
 
-The top bar is a one-line status strip with no box or title bar. Run state sits
-on the left; provider, interface, and counters are aligned on the right. The
-Packets tab starts a separate tshark preview automatically so real packet data
-is visible immediately; use Start, Stop, Pause, and Clear to control it.
+Main-menu globals: `help`, `version`, `status`, `clear`, `quit` (`exit`).
 
-Every five seconds the Review service aggregates packets into flows and scores
-them locally first. A flow is sent to the configured LLM provider only when its
-deterministic score crosses the review threshold, which keeps normal mDNS, SSDP,
-ARP, and HTTPS chatter from spending tokens. If the model finds nothing
-suspicious, the Review status says clean and nothing else happens. If it finds
-something suspicious, the Review tab adds a row with severity, confidence,
-summary, and the exact flow/IP/packet lines; colors the row; rings the bell; and
-shows a notification. Use TP or FP to store operator feedback in SQLite for future tuning. Disable LLM analysis in Configuration to
-stop live review entirely.
+The prompt is Metasploit-style: `netaresenal > ` at the main menu and
+`netaresenal/wifi > ` inside a module, with the current directory in red.
+Module and command names are bold, warnings are yellow, and
+`clear` wipes both the screen and the scrollback and leaves a blank screen with
+just the prompt; it does not reprint a banner, module listing, or help text.
 
-Flow scoring covers:
+Ctrl+C never closes the shell: at the prompt it prints a reminder to type
+`exit` to leave the current module or `quit` to close the shell. The banner
+rotates through a few one-line variants on each launch and on `clear`. Set
+`NO_COLOR=1` to disable colors.
 
-- port scans and network sweeps
-- authentication brute force against SSH, RDP, SMB, FTP, and Telnet
-- SYN, RST, and ICMP floods
-- high-entropy DNS and TXT/NULL/ANY bursts
-- ARP/MAC conflicts
-- deauthentication floods
-- external access to sensitive ports
-- large one-way outbound transfers
+### Wi-Fi toolkit
 
-False-positive controls:
+The `wifi` module is a Python port of the active Wi-Fi workflow: adapter and
+driver checks, NetworkManager release, monitor mode, passive scans, deauth,
+WPA handshake capture, wordlist cracking, and pcap capture. Run the shell as
+root (`sudo netaresenal shell`) or let the interactive `sudo` prompt appear.
 
-- weak single signals stay below the review threshold
-- strong signals need a score of 25 or more before the LLM is called
-- the prompt excludes normal CDN HTTPS, backups, updates, mDNS, SSDP, DHCP,
-  ARP, and NTP
-- a Review finding needs supporting evidence and at least 0.5 confidence
+```text
+netaresenal > wifi
+netaresenal/wifi > setup                      # full adapter/driver/monitor setup
+netaresenal/wifi > setup driver fallback      # switch kernel driver
+netaresenal/wifi > setup monitor off          # leave monitor mode
+netaresenal/wifi > install                    # missing tools + install hints
+netaresenal/wifi > scan 15                    # list nearby access points
+netaresenal/wifi > target 3                   # select one
+netaresenal/wifi > kick 20                    # deauth all clients
+netaresenal/wifi > handshake 60               # capture a WPA handshake
+netaresenal/wifi > wpscrack /usr/share/wordlists/rockyou.txt
+netaresenal/wifi > pcap 30                    # save traffic for the selected AP
+netaresenal/wifi > restore                    # back to managed mode
+```
 
-The bottom bar keeps the key hints on the left and swaps the action buttons
-when you change sections:
+`setup` owns the adapter settings: run it with no arguments for the full
+driver + NetworkManager + monitor-mode preparation, `setup driver` to inspect
+the current driver, `setup driver preferred|fallback|<name>` to switch it, and
+`setup monitor on|off` to toggle monitor mode. `install` lists missing tools
+and their install hints without changing anything.
 
-- Threats: Start, Stop, Restart, Check, Clear (wipes stored alerts + review findings)
-- Traffic: Start, Stop, Restart, Check
-- Packets: Start, Stop, Pause, Filter, Clear
-- Review: Review, Clear, TP, FP
-- Configuration: Save, Load, Check, plus Def, Test, All for API or Scan for Capture
-- Logs: Clear
+`wpscrack` merges the old crack/brute steps: it reuses a handshake already
+captured for the selected AP, or captures one first, then runs `aircrack-ng`
+with the given wordlist. Captures, handshakes, and crack logs are written under
+`captures/` (override with `NETARESENAL_WIFI_OUTDIR`). Wordlists ending in
+`.gz` are decompressed automatically. `restore` also runs on shell exit when
+monitor mode was enabled by the toolkit.
 
-Action buttons are flat and borderless with a subtle fill on hover/focus.
-Configuration labels, inputs, selects, and buttons use a compact bordered style.
-Tab switching is instant; animations are disabled.
+`scan`, `kick`, `handshake`, `pcap`, and `wpscrack` open a large `xterm`
+window docked to the right edge of the screen with a 14pt monospace font, so
+you can watch `airodump-ng`, `aireplay-ng`, and `aircrack-ng` work live. The
+window closes when the tool finishes and the shell then prints the parsed
+result. On a headless host, or when `xterm` is unavailable, they fall back to
+silent capture; force that behavior with `NETARESENAL_WIFI_XTERM=0`.
 
-Themes:
+Only use these active attacks on networks you own or are authorized to test.
 
-- `default` — pure black OLED with cyan accents.
-- `dark` — Tokyo Night.
-- `light` — light terminal palette.
-- `mono` — accessible, no color.
-- `cyber` — neon green and magenta.
+The monitor runs as a child process (`python -m netaresenal.cli run`), so the
+prompt stays responsive. `stop` and `restart` control it cleanly. `ticker on`
+streams new SQLite findings into the terminal, and `events` renders a table of
+recent detector alerts and LLM review findings.
 
-Keyboard shortcuts:
+Settings are dotted keys. `Tab` completes command names, sections, detector
+names, alert channels, and common setting keys. `save` writes `config.yaml` and
+`.env`; nothing is persisted until you run it.
 
-| Key | Action |
-|---|---|
-| `F5` | Start the monitor. |
-| `F6` | Stop the monitor. |
-| `F7` | Restart the monitor. |
-| `Ctrl+S` | Save the configuration to `config.yaml` and `.env`. |
-| `1` … `6` | Jump to Threats, Packets, Review, Traffic, Configuration, or Logs. |
-| `q` | Stop the monitor and quit. |
-
-The monitor runs as a child process, so restart is clean and the UI stays
-responsive. The Configuration tab contains every static setting: API provider,
-key, base URL, model, timeout, capture interface, BPF filter, detector
-selection, thresholds, alert channels and secrets, storage paths, and theme.
-
-The Capture tab lists only physical interfaces: the laptop Ethernet/Wi-Fi
-adapters plus USB-backed adapters. Loopback, Docker bridges, veth pairs, and VPN
-tunnels are hidden. It detects USB adapters through sysfs and shows their
-vendor/product names, for example `wlx... · USB: Realtek 802.11n NIC`. Use the
-Scan button after plugging one in. The same information is available
-from `netsentinel interfaces` (`--all` shows virtual interfaces too).
+The Capture view (`interfaces`) lists only physical interfaces: the laptop
+Ethernet/Wi-Fi adapters plus USB-backed adapters. Loopback, Docker bridges,
+veth pairs, and VPN tunnels are hidden. USB adapters are detected through sysfs
+and show their vendor/product names, for example `wlx... · USB: Realtek
+802.11n NIC`. The same information is available from `netaresenal interfaces`
+(`--all` shows virtual interfaces too).
 
 **A note on visibility:** a Wi-Fi adapter in *managed* mode (the default) only
 hands the kernel your own unicast traffic plus broadcasts such as ARP and DHCP.
 That means detectors "only see what you do", not what other devices are doing.
-NetSentinel warns about this in the TUI and in `netsentinel validate --offline`.
-To monitor the whole segment, use the **Monitor** button on the Capture tab (or
-`netsentinel monitor-mode <iface>`), or capture on a wired/mirrored (SPAN)
+netaresenal warns about this in `status` and in `netaresenal validate --offline`.
+To monitor the whole segment, use `wifi setup monitor on` (or
+`netaresenal monitor-mode <iface>`), or capture on a wired/mirrored (SPAN)
 interface.
 
 **RTL8188EUS adapters** (TP-Link TL-WN722N v2/v3 and similar) ship with the
-in-tree `rtl8xxxu` driver, which does not expose monitor mode. The Monitor
-button detects this and automatically rebinds the USB device to the `8188eu`
+in-tree `rtl8xxxu` driver, which does not expose monitor mode. The monitor-mode
+helper detects this and automatically rebinds the USB device to the `8188eu`
 driver before switching to monitor mode, so monitor mode works without manual
 driver juggling. The driver stays on `8188eu` afterward.
 
-After entering monitor mode, a **Choose a network** popup scans for nearby
-access points (`iw dev <iface> scan`) and lists their SSID, channel, BSSID, and
-signal. Pick one to lock the adapter to that channel — a monitor-mode radio
-listens to a single channel at a time, so this targets the network you actually
-want to watch. Skip keeps the current channel. The same is available from
-`netsentinel monitor-mode <iface>` (see `--status`).
+> **Stability warning:** rebinding the driver (and monitor mode itself) can hang
+> the kernel on some RTL8188EUS adapters, requiring a reboot. Save your work
+> first, and prefer a dedicated adapter rather than your primary Wi-Fi link.
 
-The API tab has Test connection for the active provider and Test all
-providers for a parallel check of Ollama, OpenAI, Anthropic Claude, DeepSeek, and
-Custom. Missing keys and unreachable endpoints are shown inline. The CLI
-equivalent is `netsentinel providers --check`.
+After entering monitor mode (or running `wifi setup`), `wifi scan` runs
+`airodump-ng` for a few seconds (passive beacon listening) and lists nearby
+networks with SSID, channel, BSSID, and signal. Lock the adapter to one channel
+with `wifi channel <n>` — a monitor-mode radio listens to a single channel at a
+time, so this targets the network you actually want to watch.
 
-New alerts appear in the Threats tab, color the entire row red for high/critical
-findings, flash the alert count in the top bar, play the terminal bell, and show
-a notification toast. Detected events still trigger a toast even when alert
-delivery is disabled or suppressed by the cooldown. The Threats tab shows every
-severity — low, medium, high, and critical — in one merged timeline of detector
-alerts and LLM review findings. Use the Clear button on the Threats tab to wipe
-stored alerts and review findings; they otherwise persist in SQLite across
-restarts. The Traffic tab summarizes the last 120 seconds instead of listing
-individual events.
+`providers check` tests Ollama, OpenAI, Anthropic Claude, DeepSeek, and Custom
+in parallel and shows missing keys or unreachable endpoints inline.
 
-```bash
-make run                 # same as: netsentinel tui
-make run-headless        # same as: netsentinel run
-docker compose run --rm netsentinel tui
-```
-
-The TUI needs a real TTY. In scripts, systemd, or CI use `netsentinel run`
+The shell runs on the host only: it needs a real TTY and the host interface
+list. In scripts, systemd, or CI use `netaresenal run` (native or in Docker)
 instead.
 
 ---
@@ -398,80 +442,100 @@ instead.
 
 | Command | Purpose |
 |---|---|
-| `netsentinel setup` | Interactive first-run wizard. `--force` overwrites existing files. |
-| `netsentinel tui` | Full-screen control center: configuration, live status, start/stop/restart, events, and logs. |
-| `netsentinel config` | Interactive settings menu for capture, detection, LLM, alerts, storage, and theme. `--show`/`--json` print the redacted config; `--theme NAME` sets and saves a theme. |
-| `netsentinel run` | Headless capture/detect/analyze/alert loop (Docker, systemd, scripts). |
-| `netsentinel validate` | Validate config, rules, tshark/Scapy, capture permissions, interface, storage, channels, LLM. `--offline` skips the provider call. |
-| `netsentinel test-alert` | Send a synthetic alert through every configured channel. `--severity` selects the test severity. |
-| `netsentinel replay <file>` | Run detectors against a pcap/pcapng/JSON/JSONL file. `--mock-llm`, `--no-llm`, `--json`. |
-| `netsentinel dashboard` | Live `rich` view of recent alerts from SQLite. `--db`, `--refresh`. |
-| `netsentinel interfaces` | List physical and USB-backed interfaces with addresses and adapter names. `--all` includes loopback/Docker/virtual interfaces. |
-| `netsentinel monitor-mode <iface>` | Enter monitor mode on a wireless interface (`--off` to revert, `--status` to report). Rebinds RTL8188EUS adapters to the `8188eu` driver first. Needs root. |
-| `netsentinel providers` | List every LLM provider. `--check` tests all configured API keys and endpoints; `--json`, `--strict`. |
-| `netsentinel version` | Print the version. |
+| `netaresenal setup` | Open the shell and run the guided first-run setup. `--force` skips the existing-config notice. |
+| `netaresenal shell` | Interactive shell: configuration, monitor control, events, Wi-Fi tools, and validation. |
+| `netaresenal tui` | Hidden compatibility alias for `netaresenal shell`. |
+| `netaresenal config` | Open the shell, or use `--show`/`--json` to print the redacted config and `--theme NAME` to save a theme. |
+| `netaresenal run` | Headless capture/detect/analyze/alert loop (Docker, systemd, scripts). |
+| `netaresenal validate` | Validate config, rules, tshark/Scapy, capture permissions, interface, storage, channels, LLM. `--offline` skips the provider call. |
+| `netaresenal doctor` | Check host tools (`tshark`, `dumpcap`, `iw`, `airmon-ng`, `notify-send`) and capture permissions. `--json` for scripts. |
+| `netaresenal test-alert` | Send a synthetic alert through every configured channel. `--severity` selects the test severity. |
+| `netaresenal replay <file>` | Run detectors against a pcap/pcapng/JSON/JSONL file. `--mock-llm`, `--no-llm`, `--json`. |
+| `netaresenal dashboard` | Live `rich` view of recent alerts from SQLite. `--db`, `--refresh`. |
+| `netaresenal interfaces` | List physical and USB-backed interfaces with addresses and adapter names. `--all` includes loopback/Docker/virtual interfaces. |
+| `netaresenal monitor-mode <iface>` | Enter monitor mode on a wireless interface (`--off` to revert, `--status` to report). Rebinds RTL8188EUS adapters to the `8188eu` driver first. Needs root. |
+| `netaresenal providers` | List every LLM provider. `--check` tests all configured API keys and endpoints; `--json`, `--strict`. |
+| `netaresenal version` | Print the version. |
 
 Common options: `--config PATH`, `--env-file PATH`.
 
 Useful examples:
 
 ```bash
-netsentinel tui
-netsentinel interfaces
-netsentinel providers --check
-netsentinel replay tests/fixtures/sample_packets.json --mock-llm
-netsentinel replay capture.pcap --no-llm --json > events.json
-netsentinel run --interface eth0 --no-alerts
-netsentinel validate --offline
-netsentinel test-alert --severity critical
+netaresenal shell
+netaresenal doctor
+netaresenal interfaces
+netaresenal providers --check
+netaresenal replay tests/fixtures/sample_packets.json --mock-llm
+netaresenal replay capture.pcap --no-llm --json > events.json
+netaresenal run --interface eth0 --no-alerts
+netaresenal validate --offline
+netaresenal test-alert --severity critical
 ```
 
 ---
 
-## Interactive settings menu
+## Shell commands
 
-`netsentinel setup` is the first-run wizard. After that, use `netsentinel config`
-to change individual settings without re-running the whole wizard:
+The module directories above are the primary interface. Every command is also
+available by its flat name from the main menu, so scripts and older habits keep
+working. Run `help` inside the shell for the live list; this is the reference.
 
-```bash
-netsentinel config
-```
+| Command | Usage | Notes |
+|---|---|---|
+| `help` | `help [command]` | Usage and subcommands for one command. |
+| `version` | `version` | Installed version. |
+| `set` | `set <key> <value>` | Change one dotted setting in memory. Quote values with spaces. |
+| `get` | `get <key>` | Print one setting. |
+| `show` | `show [section]` | Redacted config: `capture`, `detection`, `llm`, `alerts`, `storage`, `ui`, `secrets`, or `all`. |
+| `save` | `save` | Write `config.yaml` and `.env` (secrets file is `0600`). |
+| `reload` | `reload` | Re-read both files and discard in-memory changes. |
+| `modules` | `modules [on\|off] <name>` | Bare `modules` lists detector state. |
+| `channels` | `channels [on\|off] <name>` | Bare `channels` lists alert-channel state. |
+| `status` | `status` | Run state, provider/model, interface, counts, and missing secrets. |
+| `run` (`start`) | `run` | Start the monitor child process. |
+| `stop` | `stop` | Stop the monitor. |
+| `restart` | `restart` | Stop and start the monitor. |
+| `events` | `events [n]` | Recent SQLite alerts and LLM review findings (default 20). |
+| `traffic` | `traffic [seconds]` | Short capture + throughput/talker/beacon analytics (default 5s). |
+| `packets` | `packets [seconds]` | Short live packet feed (default 10s). |
+| `interfaces` | `interfaces` | Physical/USB interfaces with addresses, mode, and default flag. |
+| `providers` | `providers [check]` | Provider table; `check` tests every key and endpoint. |
+| `wifi` | `wifi status\|setup [driver ...\|monitor on\|off]\|install\|scan [s]\|list\|target <n>\|kick [n]\|handshake [s]\|wpscrack [wordlist]\|pcap [s]\|channel <n>\|restore` | Adapter/driver setup, AP scans, deauth, handshake capture/cracking, and pcaps. |
+| `validate` | `validate` | Offline config/rule/capture validation. |
+| `doctor` | `doctor` | Host tool and capture-permission check. |
+| `alert` | `alert test [low\|medium\|high\|critical]` | Send a synthetic alert through configured channels. |
+| `replay` | `replay <file>` | Run detectors against a pcap/JSON/JSONL file. |
+| `ticker` | `ticker on\|off` | Stream new findings as they arrive. |
+| `setup` | `setup` | Guided provider/interface setup. |
+| `clear` | `clear` | Clear the screen and scrollback, leaving only the prompt. |
+| `quit` (`exit`) | `quit` | Leave the shell. |
 
-The menu edits the in-memory configuration and writes files only when you choose
-**Save and exit**:
+Supported `set` keys include `capture.interface`, `capture.bpf`,
+`capture.window`, `capture.buffer`, `detection.cooldown`,
+`detection.thresholds.*`, `llm.provider`, `llm.model`, `llm.base_url`,
+`llm.api_key`, `llm.enabled`, `llm.min_severity`, `llm.timeout`,
+`alerts.min_severity`, `alerts.channels`, `storage.db`, `storage.jsonl`, and
+`ui.theme`. `Tab` completes these keys and their values where possible.
 
-| Section | What it changes |
-|---|---|
-| Capture | Interface (picked from the host), BPF filter, window size, buffer cap. |
-| Detection | Enabled detectors, alert cooldown, and every detector threshold. |
-| LLM analysis | Provider (Ollama, OpenAI, Claude, DeepSeek, custom), model, base URL, API key, timeout, minimum severity. |
-| Alerts | Telegram/Discord/desktop channels, credentials, minimum alert severity. |
-| Storage | SQLite and JSONL paths. |
-| Appearance / theme | Terminal theme with an immediate preview. |
-| Show current settings | Effective config with secrets shown as `set`/`missing`. |
-
-Available themes: `default` (cyan accents; pure black OLED in the control
-center), `dark`, `light`, `mono`, and `cyber`. The choice is stored in
-`config.yaml` under `ui.theme` and applies to the setup wizard, validation
-output, replay tables, and the dashboard.
+Available themes: `default` (cyan accents), `dark`, `light`, `mono`, and
+`cyber`. The choice is stored in `config.yaml` under `ui.theme` and applies to
+validation output, replay tables, and the dashboard.
 
 Non-interactive equivalents:
 
 ```bash
-netsentinel config --show              # redacted YAML
-netsentinel config --show --json       # machine-readable JSON
-netsentinel config --theme cyber       # set and save a theme
+netaresenal config --show              # redacted YAML
+netaresenal config --show --json       # machine-readable JSON
+netaresenal config --theme cyber       # set and save a theme
 ```
 
-Inside Docker:
+Inside Docker, only the non-interactive form makes sense:
 
 ```bash
-docker compose run --rm netsentinel config
-docker compose run --rm netsentinel config --show
+docker compose --profile tools run --rm tools config --show
+docker compose --profile tools run --rm tools config --show --json
 ```
-
-The interactive menu needs a TTY. Use `--show` or edit `config/config.yaml` and
-`.env` directly in scripts and CI.
 
 ---
 
@@ -490,11 +554,11 @@ Path overrides are available for packaged or container deployments:
 
 | Variable | Meaning |
 |---|---|
-| `NETSENTINEL_HOME` | Project root containing `config/` and `data/`. |
-| `NETSENTINEL_CONFIG` | Explicit path to `config.yaml`. |
-| `NETSENTINEL_ENV_FILE` | Explicit path to `.env`. |
-| `NETSENTINEL_RULES` | Explicit path to `detection_rules.json`. |
-| `NETSENTINEL_LOG_LEVEL` | Default log level when `--log-level` is not passed. |
+| `NETARESENAL_HOME` | Project root containing `config/` and `data/`. |
+| `NETARESENAL_CONFIG` | Explicit path to `config.yaml`. |
+| `NETARESENAL_ENV_FILE` | Explicit path to `.env`. |
+| `NETARESENAL_RULES` | Explicit path to `detection_rules.json`. |
+| `NETARESENAL_LOG_LEVEL` | Default log level when `--log-level` is not passed. |
 
 ### `.env`
 
@@ -561,7 +625,7 @@ Provider wire formats:
 | `llm` | `timeout_seconds` | `30` | Provider request timeout. |
 | `alerts` | `enabled` | `[telegram, discord]` | Any of `telegram`, `discord`, `desktop`. |
 | `alerts` | `min_severity` | `medium` | Minimum final severity to dispatch. |
-| `storage` | `db_path` | `data/netsentinel.db` | SQLite path. |
+| `storage` | `db_path` | `data/netaresenal.db` | SQLite path. |
 | `storage` | `jsonl_path` | `data/events.jsonl` | Raw event JSONL path. |
 | `ui` | `theme` | `default` | Terminal theme: `default`, `dark`, `light`, `mono`, or `cyber`. |
 
@@ -638,7 +702,7 @@ On Linux:
 ```bash
 sudo airmon-ng start wlx306893553503
 # use the resulting monitor interface, e.g. wlx306893553503mon
-netsentinel config    # select it and clear the BPF filter
+netaresenal config    # select it and clear the BPF filter
 make run
 ```
 
@@ -697,7 +761,7 @@ Each detector returns `Event` objects:
 
 ## LLM output contract
 
-The provider must return strict JSON. NetSentinel-AI validates it with Pydantic,
+The provider must return strict JSON. netaresenal validates it with Pydantic,
 strips optional markdown fences, and downgrades unparseable responses to
 `other`/`low` with confidence `0.0`:
 
@@ -722,7 +786,8 @@ similar strings.
 
 1. Load `.env` → `config.yaml` → `detection_rules.json`; fail fast on invalid
    configuration.
-2. If no usable `.env`, launch the setup wizard (TTY required).
+2. If no usable `.env`, fail with instructions to run `netaresenal setup`
+   (the interactive shell is the only place setup runs).
 3. Start tshark (or Scapy) and stream parsed `Packet` objects.
 4. Accumulate a rolling window (`capture.window_seconds` or `buffer_size`).
 5. Run enabled detectors → `Event` list.
@@ -742,7 +807,7 @@ similar strings.
 the four IP-level detectors:
 
 ```bash
-netsentinel replay tests/fixtures/sample_packets.json --mock-llm
+netaresenal replay tests/fixtures/sample_packets.json --mock-llm
 ```
 
 Expected summary:
@@ -762,7 +827,7 @@ Replay never writes to SQLite/JSONL, so it is safe for CI and demos.
 
 ## Adding a detector
 
-1. Create `src/netsentinel/detectors/my_detector.py`:
+1. Create `src/netaresenal/detectors/my_detector.py`:
 
    ```python
    from collections.abc import Sequence
@@ -778,9 +843,9 @@ Replay never writes to SQLite/JSONL, so it is safe for CI and demos.
            return []
    ```
 
-2. Add the name to `KNOWN_DETECTORS` in `src/netsentinel/config/models.py`.
+2. Add the name to `KNOWN_DETECTORS` in `src/netaresenal/config/models.py`.
 3. Register the class in `DETECTOR_CLASSES` in
-   `src/netsentinel/detectors/registry.py`.
+   `src/netaresenal/detectors/registry.py`.
 4. Add default thresholds to `DetectionThresholds` (or use `params` in rules).
 5. Add a rule to `config/detection_rules.json` and include the detector in
    `config/config.yaml` → `detection.enabled`.
@@ -810,17 +875,14 @@ The suite:
 - Covers SQLite/JSONL persistence, alert rendering, and the monitor pipeline.
 - Runs the full replay pipeline against the bundled fixture with the mock LLM.
 - Exercises tshark EK and flat-fixture packet normalization.
-- Drives the setup wizard and settings menu with mocked prompts, and verifies
-  the written files, secret redaction, and theme persistence.
+- Exercises shell configuration helpers (`set`/`get`/toggles/save/reload) and
+  command dispatch, including invalid keys and unknown commands.
 - Renders every built-in theme to confirm all themed markup resolves.
 - Covers Ollama, OpenAI, Anthropic Claude, DeepSeek, and custom
   OpenAI-compatible provider wiring with mocked HTTP transports.
-- Mounts the Textual control center headlessly and verifies tab switching,
-  provider fields, theme changes, and configuration saving.
-- Parses fake USB sysfs data to verify adapter-name detection.
-- Verifies full-row severity colors for alert and review rows.
-- Verifies packet-batch prompt construction, suspicion thresholds, and Review
-  table insertion with a fake LLM client.
+- Parses fake USB sysfs data to verify adapter-name detection and physical
+  interface filtering.
+- Verifies packet-batch prompt construction and suspicion thresholds.
 - Checks all-provider diagnostics, including missing keys and healthy clients.
 - Scores aggregated flows and verifies port scans, network sweeps, brute force,
   RST floods, DNS TXT bursts, ARP conflicts, deauth floods, outbound transfers,
@@ -839,8 +901,9 @@ CI-safe environment variables are cleared per test; tests never read your real
 ## Troubleshooting
 
 **`tshark: command not found`**  
-Run `sudo ./scripts/install_tshark.sh`, or install `tshark` from your package
-manager. Without it, the Scapy fallback is used automatically.
+Run `sudo ./scripts/install_host_tools.sh`, or install `tshark` from your
+package manager. Without it, the Scapy fallback is used automatically. Run
+`make doctor` to see every missing host tool at once.
 
 **`tshark` exits with a permissions error**  
 Typical symptom: the monitor starts, stops after one second, and the log shows
@@ -849,7 +912,7 @@ Typical symptom: the monitor starts, stops after one second, and the log shows
 Run the capture-permission fix once:
 
 ```bash
-make fix-capture          # same as: sudo ./scripts/install_tshark.sh
+make install-tools        # same as: sudo ./scripts/install_host_tools.sh
 ```
 
 The script grants `dumpcap` the `cap_net_raw` and `cap_net_admin`
@@ -857,20 +920,26 @@ capabilities, adds your user to the `wireshark` group, and applies an ACL so it
 works immediately without a logout. Verify with:
 
 ```bash
-netsentinel validate --offline   # capture should now be PASS
-netsentinel interfaces
+make doctor                      # tools + capture permission
+netaresenal validate --offline   # capture should now be PASS
 ```
 
+**Monitor mode or Wi-Fi scanning fails**
+Those are host-only operations. Install `iw`/`aircrack-ng` with
+`make install-tools`, then run `sudo netaresenal monitor-mode wlan0` on the
+host. The container cannot rebind host drivers.
+
 In Docker, compose already adds `NET_RAW`/`NET_ADMIN`, so live capture works
-without host changes.
+without host changes once the host tools and `.env` exist.
 
 **No packets on the chosen interface**  
 Check `ip addr` and `ip route`. In Docker, `network_mode: host` only exposes
 host interfaces on Linux. Use `tshark -D` to list interfaces.
 
-**Docker first run shows no wizard**  
-Compose needs a TTY: run `docker compose up` (not `-d`) for the first run, or
-`docker compose run --rm netsentinel setup`. For logs, `docker compose logs -f`.
+**Container exits with "no usable LLM configuration"**
+The container does not run interactive setup. On the host run
+`make setup` (or edit `.env` + `config/config.yaml` directly), then
+`docker compose up -d`. `make doctor` verifies the host side.
 
 **Ollama connection refused**  
 Start `ollama serve`, pull the model (`ollama pull mistral`), and verify
@@ -878,17 +947,18 @@ Start `ollama serve`, pull the model (`ollama pull mistral`), and verify
 keep the default base URL.
 
 **LLM analysis falls back to heuristic**  
-Check `netsentinel validate` (without `--offline`). Provider errors are logged
+Check `netaresenal validate` (without `--offline`). Provider errors are logged
 and downgraded without stopping capture.
 
-**The control center will not start the monitor**  
-The TUI blocks Start until provider credentials and enabled alert channels are
-configured. Open the Configuration tab, fill in the provider and any channel
-secrets, press `Ctrl+S`, then `F5`. `netsentinel validate` shows exactly what is
-missing.
+**The shell will not start the monitor**
 
-**The TUI is garbled or has no colors**  
-Use a modern terminal with 256-color support and run `netsentinel tui` from a
+`run` refuses until provider credentials and enabled alert channels are
+configured. Use `setup` or `set`, then `status` to see exactly what is missing.
+`netaresenal validate` shows the same checks.
+
+**The shell is garbled or has no colors**
+
+Use a modern terminal with 256-color support and run `netaresenal shell` from a
 real TTY (not a pipe). `make run-headless` is the non-interactive path.
 
 **DeepSeek, Claude, or a custom endpoint returns 401/404**  
@@ -897,7 +967,7 @@ Check the provider's `*_BASE_URL` and model id. Claude uses
 Custom endpoints must expose an OpenAI-compatible `/chat/completions` path.
 
 **No alerts arrive**  
-Run `netsentinel test-alert`. Confirm the channel is listed in
+Run `netaresenal test-alert`. Confirm the channel is listed in
 `alerts.enabled`, credentials are present, and the final severity meets
 `alerts.min_severity`. Desktop notifications need `notify-send` (Linux),
 `osascript` (macOS), or PowerShell (Windows).
@@ -910,7 +980,7 @@ override config thresholds, so check both files.
 
 ## Security and privacy
 
-- NetSentinel-AI is **passive**: it does not inject, block, or modify traffic.
+- netaresenal is **passive**: it does not inject, block, or modify traffic.
 - Only packet metadata and derived features are stored. Payload bytes are not
   persisted. Event features may include DNS names and IP addresses.
 - Secrets live in `.env` (mode `0600`) and are excluded from YAML serialization,
@@ -947,39 +1017,40 @@ Read [SECURITY.md](SECURITY.md) for reporting and hardening guidance.
 │   ├── config.yaml
 │   ├── detection_rules.json
 │   └── logging.yaml
-├── src/netsentinel/
+├── src/netaresenal/
 │   ├── main.py
 │   ├── cli.py
 │   ├── replay.py
 │   ├── errors.py
-│   ├── config/{loader,models}.py
-│   ├── capture/{tshark_runner,packet_parser}.py
-│   ├── analysis/{flows,traffic}.py
+│   ├── config/{loader,models,display}.py
+│   ├── capture/{tshark_runner,packet_parser,interfaces,network}.py
+│   ├── analysis/{flows,traffic,review}.py
 │   ├── detectors/{base,port_scan,dns_tunnel,arp_spoof,traffic_spike,wifi_deauth,router_admin,beaconing,registry}.py
 │   ├── llm/{base,ollama_client,openai_client,anthropic_client,prompts,providers}.py
 │   ├── alerts/{base,telegram,discord,desktop}.py
 │   ├── storage/{db,events}.py
-│   ├── tui/{app,setup_wizard,config_menu,dashboard,theme}.py
-│   ├── tui/app.tcss
+│   ├── shell/{commands,completer,context,shell}.py
+│   ├── ui/{dashboard,theme}.py
 │   └── utils/logger.py
 ├── tests/
 │   ├── fixtures/sample_packets.json
 │   ├── conftest.py
 │   ├── test_config_loader.py
-│   ├── test_config_menu.py
 │   ├── test_detectors.py
+│   ├── test_interfaces.py
 │   ├── test_llm_clients.py
 │   ├── test_monitor.py
 │   ├── test_packet_parser.py
+│   ├── test_packet_review.py
 │   ├── test_replay.py
-│   ├── test_setup_wizard.py
+│   ├── test_shell.py
 │   ├── test_storage_and_alerts.py
 │   ├── test_theme.py
-│   ├── test_traffic.py
-│   └── test_tui.py
+│   └── test_traffic.py
 └── scripts/
     ├── entrypoint.sh
-    └── install_tshark.sh
+    ├── install_host_tools.sh
+    └── install_tshark.sh   # compatibility wrapper
 ```
 
 ---
